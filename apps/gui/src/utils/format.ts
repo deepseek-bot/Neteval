@@ -1,5 +1,8 @@
 import type {
+  AssessmentReport,
   LinkProtocol,
+  LinkStepName,
+  LinkTargetReport,
   NatFiltering,
   NatMapping,
   NatStatus,
@@ -268,6 +271,88 @@ export function normalizeHost(raw: string): string {
   return trimmed;
 }
 
+export function isIpLiteral(raw: string): boolean {
+  const norm = normalizeHost(raw);
+  return isIpv4Literal(norm) || isIpv6Literal(norm);
+}
+
+export function isValidDomainOrIp(raw: string): boolean {
+  const norm = normalizeHost(raw).replace(/\.+$/, '');
+  if (!norm || norm.length > 255) return false;
+  if (isIpv4Literal(norm) || isIpv6Literal(norm)) return true;
+  const labels = norm.split('.');
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)) {
+      return false;
+    }
+  }
+  return /[A-Za-z]/.test(labels[labels.length - 1]);
+}
+
+export function parsePastedLinkHost(raw: string): {
+  host: string;
+  port?: number;
+  mode?: 'tcp' | 'tls_sni';
+} {
+  let s = raw.trim();
+  if (!s) return { host: '' };
+
+  let mode: 'tcp' | 'tls_sni' | undefined;
+  const lower = s.toLowerCase();
+  if (lower.startsWith('https://') || lower.startsWith('tls://')) {
+    mode = 'tls_sni';
+    s = s.slice(s.indexOf('://') + 3);
+  } else if (lower.startsWith('http://') || lower.startsWith('tcp://')) {
+    mode = 'tcp';
+    s = s.slice(s.indexOf('://') + 3);
+  }
+
+  // Strip path, query, fragment
+  const slashIdx = s.search(/[/?#]/);
+  if (slashIdx >= 0) {
+    s = s.slice(0, slashIdx);
+  }
+  s = s.trim();
+
+  if (!s) return { host: '', mode };
+
+  // [IPv6]:port
+  if (s.startsWith('[')) {
+    const closeIdx = s.indexOf(']');
+    if (closeIdx > 1) {
+      const inner = s.slice(1, closeIdx);
+      const rest = s.slice(closeIdx + 1).trim();
+      if (rest.startsWith(':')) {
+        const port = parseValidPort(rest.slice(1));
+        if (port !== null) {
+          return { host: inner, port, mode };
+        }
+      }
+      if (!rest && isIpv6Literal(inner)) {
+        return { host: inner, mode };
+      }
+    }
+  }
+
+  // Bare IPv6
+  if (isIpv6Literal(s)) {
+    return { host: normalizeHost(s), mode };
+  }
+
+  // host:port
+  const colonIdx = s.lastIndexOf(':');
+  if (colonIdx > 0 && s.indexOf(':') === colonIdx) {
+    const hostPart = normalizeHost(s.slice(0, colonIdx));
+    const port = parseValidPort(s.slice(colonIdx + 1));
+    if (port !== null && hostPart) {
+      return { host: hostPart, port, mode };
+    }
+  }
+
+  return { host: normalizeHost(s).replace(/\.+$/, ''), mode };
+}
+
 export function formatHostPort(host: string, port: number): string {
   const normalized = normalizeHost(host);
   if (isIpv6Literal(normalized)) {
@@ -402,11 +487,140 @@ export function formatPunchStrategy(strategy: PunchStrategy): string {
   }
 }
 
-export function formatLinkProtocol(protocol: LinkProtocol): string {
+export function linkTargetHost(target: LinkTargetReport): string {
+  return target.host ?? target.host_ip ?? '';
+}
+
+export function formatLinkProtocol(protocol: LinkProtocol, fallbackHost?: string): string {
   if (protocol === 'tcp') {
     return 'TCP';
   }
-  return `TLS+SNI (${protocol.tls_sni.sni})`;
+  const sni = protocol.tls_sni.sni?.trim() || fallbackHost?.trim();
+  return sni ? `TLS+SNI (${sni})` : 'TLS+SNI';
+}
+
+export function formatLinkStepName(step: LinkStepName): string {
+  switch (step) {
+    case 'dns':
+      return 'DNS 解析';
+    case 'tcp_connect':
+      return 'TCP 建联';
+    case 'tls_client_hello':
+      return '发送 ClientHello (SNI)';
+    case 'tls_server_hello':
+      return '接收 ServerHello';
+  }
+}
+
+export function formatLinkStatusBadge(
+  sent: number,
+  received: number,
+  probed = true,
+): { label: string; tone: 'excellent' | 'unstable' | 'failed' | 'muted' } {
+  if (!probed) {
+    return { label: '未探测', tone: 'muted' };
+  }
+  if (sent === 0 || received === 0) {
+    return { label: '不可达', tone: 'failed' };
+  }
+  if (received < sent) {
+    return { label: `部分失败 (${received}/${sent})`, tone: 'unstable' };
+  }
+  return { label: '可达', tone: 'excellent' };
+}
+
+export function formatLinkReportText(report: AssessmentReport): string {
+  const links = report.link_reports ?? [];
+  const lines: string[] = [];
+  lines.push(`报告 ID: ${report.report_id}`);
+  lines.push(`时间: ${formatTime(report.created_unix_ms)}`);
+  lines.push(`目标数: ${links.length}`);
+
+  for (const t of links) {
+    const host = linkTargetHost(t);
+    const title = t.label.trim() ? `${t.label.trim()} (${formatHostPort(host, t.port)})` : formatHostPort(host, t.port);
+    const status = formatLinkStatusBadge(t.sent, t.received, true).label;
+    lines.push('');
+    lines.push(`=== ${title} ===`);
+    lines.push(`握手方式: ${formatLinkProtocol(t.protocol, host)}`);
+    lines.push(`总体状态: ${status} (${t.received}/${t.sent}, 丢包 ${formatLossPct(t.loss_ratio)})`);
+    lines.push(
+      `总 RTT: 平均 ${formatMs(t.avg_rtt_ms)} / 最小 ${formatMs(t.min_rtt_ms)} / 最大 ${formatMs(t.max_rtt_ms)}`,
+    );
+
+    if (t.dns) {
+      lines.push(`DNS 解析: ${t.dns.queried_host} (耗时 ${formatMs(t.dns.elapsed_ms)})`);
+      if (t.dns.error) {
+        lines.push(`  DNS 错误: ${t.dns.error}`);
+      }
+      if (t.dns.ipv4_addrs.length === 0) {
+        lines.push('  IPv4 (A): 无记录');
+      } else {
+        for (const ip of t.dns.ipv4_addrs) {
+          lines.push(`  IPv4 (A): ${ip}`);
+        }
+      }
+      if (t.dns.ipv6_addrs.length === 0) {
+        lines.push('  IPv6 (AAAA): 无记录');
+      } else {
+        for (const ip of t.dns.ipv6_addrs) {
+          lines.push(`  IPv6 (AAAA): ${ip}`);
+        }
+      }
+    }
+
+    const ipList =
+      t.ip_results && t.ip_results.length > 0
+        ? t.ip_results
+        : [
+            {
+              ip: host,
+              ip_family: (isIpv6Literal(host) ? 'ipv6' : 'ipv4') as 'ipv4' | 'ipv6',
+              probed: true,
+              reachable: t.reachable,
+              sent: t.sent,
+              received: t.received,
+              loss_ratio: t.loss_ratio,
+              avg_rtt_ms: t.avg_rtt_ms,
+              min_rtt_ms: t.min_rtt_ms,
+              max_rtt_ms: t.max_rtt_ms,
+              samples: t.samples,
+            },
+          ];
+
+    for (const ipRes of ipList) {
+      const fam = ipRes.ip_family === 'ipv6' ? 'IPv6' : 'IPv4';
+      const badge = formatLinkStatusBadge(ipRes.sent, ipRes.received, ipRes.probed).label;
+      lines.push(`  [${fam}] ${formatHostPort(ipRes.ip, t.port)} -> ${badge}`);
+      if (!ipRes.probed) {
+        continue;
+      }
+      lines.push(
+        `    收发: ${ipRes.received}/${ipRes.sent} | 丢包 ${formatLossPct(ipRes.loss_ratio)} | 总 RTT ${formatMs(ipRes.avg_rtt_ms)} (TCP ${formatMs(ipRes.avg_tcp_rtt_ms)} / TLS ${formatMs(ipRes.avg_tls_rtt_ms)})`,
+      );
+      if (ipRes.tls_version || ipRes.tls_cipher) {
+        lines.push(
+          `    TLS 协商: ${ipRes.tls_version ?? '--'} / ${ipRes.tls_cipher ?? '--'}`,
+        );
+      }
+      for (const s of ipRes.samples) {
+        const sHead = s.rtt_ms !== null && s.rtt_ms !== undefined ? `${s.rtt_ms.toFixed(1)} ms` : '失败';
+        lines.push(`    第 ${s.seq} 次: ${sHead}`);
+        if (s.steps && s.steps.length > 0) {
+          for (const st of s.steps) {
+            const mark = st.status === 'ok' ? '成功' : st.status === 'failed' ? '失败' : '跳过';
+            const ms = st.elapsed_ms !== null && st.elapsed_ms !== undefined ? ` (${st.elapsed_ms.toFixed(1)} ms)` : '';
+            const msg = st.error ?? st.detail ?? '';
+            lines.push(`      [${mark}] ${formatLinkStepName(st.step)}${ms}${msg ? ` - ${msg}` : ''}`);
+          }
+        } else if (s.error) {
+          lines.push(`      错误: ${s.error}`);
+        }
+      }
+    }
+  }
+
+  return lines.join('\n');
 }
 
 export interface FormattedNatNote {

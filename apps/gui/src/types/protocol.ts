@@ -138,11 +138,31 @@ export interface P2pReport {
   interrupted_reason: string | null;
 }
 
-export type LinkProtocol = 'tcp' | { tls_sni: { sni: string } };
+export type LinkProtocol = 'tcp' | { tls_sni: { sni?: string | null } };
+
+export type LinkStepName = 'dns' | 'tcp_connect' | 'tls_client_hello' | 'tls_server_hello';
+
+export type LinkStepStatus = 'ok' | 'failed' | 'skipped';
+
+export interface LinkHandshakeStep {
+  step: LinkStepName;
+  status: LinkStepStatus;
+  elapsed_ms?: number | null;
+  detail?: string | null;
+  error?: string | null;
+}
+
+export interface LinkDnsResolution {
+  queried_host: string;
+  elapsed_ms?: number | null;
+  ipv4_addrs: string[];
+  ipv6_addrs: string[];
+  error?: string | null;
+}
 
 export interface LinkTarget {
   label: string;
-  host_ip: string;
+  host: string;
   port: number;
   protocol: LinkProtocol;
 }
@@ -152,20 +172,46 @@ export interface LinkTaskInput {
   attempts_per_target: number;
   timeout_ms: number;
   max_concurrency: number;
+  probe_all_ips?: boolean;
 }
 
 export interface LinkSample {
   seq: number;
   rtt_ms: number | null;
   tcp_rtt_ms?: number | null;
+  tls_rtt_ms?: number | null;
+  tls_version?: string | null;
+  tls_cipher?: string | null;
   error?: string | null;
+  steps?: LinkHandshakeStep[];
+}
+
+export interface LinkIpProbeResult {
+  ip: string;
+  ip_family: IpFamily;
+  probed: boolean;
+  reachable: boolean;
+  sent: number;
+  received: number;
+  loss_ratio: number;
+  avg_rtt_ms: number | null;
+  min_rtt_ms: number | null;
+  max_rtt_ms: number | null;
+  avg_tcp_rtt_ms?: number | null;
+  avg_tls_rtt_ms?: number | null;
+  tls_version?: string | null;
+  tls_cipher?: string | null;
+  samples: LinkSample[];
 }
 
 export interface LinkTargetReport {
   label: string;
-  host_ip: string;
+  host?: string;
+  host_ip?: string;
   port: number;
   protocol: LinkProtocol;
+  dns?: LinkDnsResolution | null;
+  ip_results?: LinkIpProbeResult[];
   reachable: boolean;
   sent: number;
   received: number;

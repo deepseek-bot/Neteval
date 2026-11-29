@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { AssessmentReport } from '../types/protocol';
 import {
-  formatHostPort,
-  formatLinkProtocol,
+  formatLinkReportText,
   formatLossPct,
   formatMs,
   formatNatFiltering,
@@ -14,6 +13,7 @@ import {
   formatTime,
 } from '../utils/format';
 import LatencyChart from './LatencyChart.vue';
+import LinkReportView from './LinkReportView.vue';
 
 const props = defineProps<{
   report: AssessmentReport | null;
@@ -32,6 +32,26 @@ const formattedNatNotes = computed(() =>
   props.report?.nat_report ? formatNatNoteEntries(props.report.nat_report.notes) : [],
 );
 
+const copied = ref(false);
+let copyResetTimer: number | null = null;
+
+async function copyLinkText(): Promise<void> {
+  if (!props.report?.link_reports?.length) return;
+  try {
+    await navigator.clipboard.writeText(formatLinkReportText(props.report));
+    copied.value = true;
+    if (copyResetTimer !== null) {
+      window.clearTimeout(copyResetTimer);
+    }
+    copyResetTimer = window.setTimeout(() => {
+      copied.value = false;
+      copyResetTimer = null;
+    }, 1500);
+  } catch {
+    // Ignore clipboard unavailability in non-secure contexts
+  }
+}
+
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === 'Escape' && props.report) {
     emit('close');
@@ -39,7 +59,12 @@ function onKeyDown(e: KeyboardEvent): void {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeyDown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown);
+  if (copyResetTimer !== null) {
+    window.clearTimeout(copyResetTimer);
+  }
+});
 </script>
 
 <template>
@@ -55,7 +80,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           <span class="modal-title mono">{{ report.report_id }}</span>
           <span class="modal-time mono">{{ formatTime(report.created_unix_ms) }}</span>
         </div>
-        <button class="btn-sm" @click="emit('close')">关闭</button>
+        <div class="modal-header-actions">
+          <button
+            v-if="report.link_reports && report.link_reports.length > 0"
+            type="button"
+            class="btn-sm"
+            @click="copyLinkText"
+          >
+            {{ copied ? '已复制' : '复制文本报告' }}
+          </button>
+          <button type="button" class="btn-sm" @click="emit('close')">关闭</button>
+        </div>
       </div>
 
       <div v-if="report.storage_warning" class="banner-warn">
@@ -195,46 +230,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
       </template>
 
       <template v-if="report.link_reports && report.link_reports.length > 0">
-        <div class="link-list">
-          <div
-            v-for="(item, idx) in report.link_reports"
-            :key="idx"
-            class="link-card"
-          >
-            <div class="link-card-head">
-              <div class="link-card-title">
-                <strong>{{ item.label }}</strong>
-                <span class="mono link-ep">{{ formatHostPort(item.host_ip, item.port) }}</span>
-                <span class="link-tag mono">{{ formatLinkProtocol(item.protocol) }}</span>
-              </div>
-              <span
-                class="link-status"
-                :class="item.reachable ? 'tone-excellent' : 'tone-failed'"
-              >
-                {{ item.reachable ? '可达' : '不可达' }}
-              </span>
-            </div>
-
-            <div class="metric-grid">
-              <div class="metric-item">
-                <span class="metric-label">丢包 / 成功</span>
-                <span class="metric-value mono">
-                  {{ formatLossPct(item.loss_ratio) }} ({{ item.received }}/{{ item.sent }})
-                </span>
-              </div>
-              <div class="metric-item">
-                <span class="metric-label">平均 RTT</span>
-                <span class="metric-value mono">{{ formatMs(item.avg_rtt_ms) }}</span>
-              </div>
-              <div class="metric-item">
-                <span class="metric-label">最小 / 最大 RTT</span>
-                <span class="metric-value mono">
-                  {{ formatMs(item.min_rtt_ms) }} / {{ formatMs(item.max_rtt_ms) }}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
+        <LinkReportView :reports="report.link_reports" :compact="isMobile" />
       </template>
     </div>
   </div>
@@ -285,6 +281,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .modal-title {
@@ -432,55 +434,5 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
 .modal-panel.mobile .nat-notes,
 .modal-panel.mobile .mapping-row {
   font-size: 13px;
-}
-
-.link-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.link-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.link-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.link-card-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.link-ep {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.link-tag {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-}
-
-.link-status {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 4px;
 }
 </style>

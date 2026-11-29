@@ -227,13 +227,14 @@ async fn gui_state_runs_link_assessment_end_to_end_and_persists_report() {
         .start_link(LinkTaskInput {
             targets: vec![LinkTarget {
                 label: "loopback".into(),
-                host_ip: addr.ip().to_string(),
+                host: addr.ip().to_string(),
                 port: addr.port(),
                 protocol: LinkProtocol::Tcp,
             }],
             attempts_per_target: 2,
             timeout_ms: 1000,
             max_concurrency: 1,
+            probe_all_ips: false,
         })
         .await
         .expect("start_link should succeed");

@@ -1,22 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { LinkTargetReport } from '../types/protocol';
 import {
   addLinkTarget,
   appStore,
   isRunning,
+  type LinkFormTarget,
   removeLinkTarget,
   runLinkTest,
   savePrefs,
   stopCurrentTask,
 } from '../stores/appState';
-import {
-  formatHostPort,
-  formatLinkProtocol,
-  formatLossPct,
-  formatMs,
-  formatStageLabel,
-} from '../utils/format';
+import { formatStageLabel, isIpLiteral, parsePastedLinkHost } from '../utils/format';
+import LinkReportView from './LinkReportView.vue';
 
 const runningInfo = computed(() =>
   typeof appStore.assessmentState === 'object' && 'running' in appStore.assessmentState
@@ -34,9 +29,28 @@ function toggleRun(): void {
   }
 }
 
-function firstError(target: LinkTargetReport): string | null {
-  const hit = target.samples.find((s) => Boolean(s.error));
-  return hit?.error ?? null;
+function handleHostBlur(item: LinkFormTarget): void {
+  const parsed = parsePastedLinkHost(item.host);
+  if (parsed.host) {
+    item.host = parsed.host;
+  }
+  if (parsed.port !== undefined) {
+    item.port = parsed.port;
+  }
+  if (parsed.mode !== undefined) {
+    item.mode = parsed.mode;
+  }
+  savePrefs();
+}
+
+function needsExplicitSni(item: LinkFormTarget): boolean {
+  return item.mode === 'tls_sni' && isIpLiteral(item.host);
+}
+
+function openResultModal(): void {
+  if (appStore.latestLinkReport) {
+    appStore.modalReport = appStore.latestLinkReport;
+  }
 }
 </script>
 
@@ -55,74 +69,86 @@ function firstError(target: LinkTargetReport): string | null {
         </button>
       </div>
 
+      <div v-if="!appStore.isMobile" class="target-col-heads">
+        <span>域名 / IP</span>
+        <span>端口</span>
+        <span>握手方式</span>
+        <span>备注（可选）</span>
+        <span></span>
+      </div>
+
       <div class="targets-list">
         <div
           v-for="(item, idx) in appStore.linkForm.targets"
           :key="idx"
-          class="target-row"
+          class="target-item"
         >
-          <input
-            v-model="item.label"
-            type="text"
-            :disabled="runningThis"
-            placeholder="名称"
-            aria-label="目标名称"
-            @change="savePrefs"
-          />
-          <input
-            v-model="item.host_ip"
-            type="text"
-            class="mono"
-            :disabled="runningThis"
-            placeholder="IPv4 / IPv6"
-            aria-label="目标 IP"
-            @change="savePrefs"
-          />
-          <input
-            v-model.number="item.port"
-            type="number"
-            min="1"
-            max="65535"
-            class="mono port-input"
-            :disabled="runningThis"
-            placeholder="端口"
-            aria-label="目标端口"
-            @change="savePrefs"
-          />
-          <select
-            v-model="item.mode"
-            :disabled="runningThis"
-            aria-label="探测协议"
-            @change="savePrefs"
-          >
-            <option value="tls_sni">TLS+SNI</option>
-            <option value="tcp">TCP</option>
-          </select>
-          <input
-            v-if="item.mode === 'tls_sni'"
-            v-model="item.sni"
-            type="text"
-            class="mono"
-            :disabled="runningThis"
-            placeholder="SNI 域名"
-            aria-label="SNI 域名"
-            @change="savePrefs"
-          />
-          <div v-else class="sni-placeholder mono">--</div>
-          <button
-            type="button"
-            class="btn-sm remove-btn"
-            :disabled="runningThis || appStore.linkForm.targets.length <= 1"
-            @click="removeLinkTarget(idx)"
-          >
-            删除
-          </button>
+          <div class="target-row">
+            <input
+              v-model="item.host"
+              type="text"
+              class="mono"
+              :disabled="runningThis"
+              placeholder="域名 / IPv4 / IPv6"
+              aria-label="域名或 IP"
+              @blur="handleHostBlur(item)"
+            />
+            <input
+              v-model.number="item.port"
+              type="number"
+              min="1"
+              max="65535"
+              class="mono port-input"
+              :disabled="runningThis"
+              placeholder="端口"
+              aria-label="端口"
+              @change="savePrefs"
+            />
+            <select
+              v-model="item.mode"
+              :disabled="runningThis"
+              aria-label="握手方式"
+              @change="savePrefs"
+            >
+              <option value="tls_sni">TLS+SNI</option>
+              <option value="tcp">TCP</option>
+            </select>
+            <input
+              v-model="item.label"
+              type="text"
+              :disabled="runningThis"
+              placeholder="备注"
+              aria-label="备注"
+              @change="savePrefs"
+            />
+            <button
+              type="button"
+              class="btn-sm remove-btn"
+              :disabled="runningThis || appStore.linkForm.targets.length <= 1"
+              @click="removeLinkTarget(idx)"
+            >
+              删除
+            </button>
+          </div>
+
+          <div v-if="needsExplicitSni(item)" class="sni-subrow">
+            <span class="sni-label">SNI 域名</span>
+            <input
+              v-model="item.sni"
+              type="text"
+              class="mono"
+              :disabled="runningThis"
+              placeholder="直连 IP 执行 TLS+SNI 需指定 SNI（如 cloudflare.com）"
+              aria-label="SNI 域名"
+              @change="savePrefs"
+            />
+          </div>
         </div>
       </div>
 
       <div class="params-row">
         <label class="param-field">
-          <span>每目标次数 (1~20)</span>
+          <span>每 IP 次数 (1~20)</span>
           <input
             v-model.number="appStore.linkForm.attempts_per_target"
             type="number"
@@ -160,6 +186,16 @@ function firstError(target: LinkTargetReport): string | null {
         </label>
       </div>
 
+      <label class="all-ips-toggle">
+        <input
+          v-model="appStore.linkForm.probe_all_ips"
+          type="checkbox"
+          :disabled="runningThis"
+          @change="savePrefs"
+        />
+        <span>遍历全部解析 IP（每协议栈最多 8 个；默认仅测 IPv4 / IPv6 各第 1 个）</span>
+      </label>
+
       <div class="link-actions">
         <button
           type="button"
@@ -168,58 +204,25 @@ function firstError(target: LinkTargetReport): string | null {
         >
           {{ runningThis ? '停止' : '开始探测' }}
         </button>
+        <button
+          v-if="appStore.latestLinkReport?.link_reports"
+          type="button"
+          class="btn-sm"
+          @click="openResultModal"
+        >
+          查看弹窗报告
+        </button>
         <span v-if="runningInfo" class="mono progress-txt">
-          {{ formatStageLabel(runningInfo.stage) }} ({{ runningInfo.progress_pct }}%)
+          {{ runningInfo.status_message || `${formatStageLabel(runningInfo.stage)} (${runningInfo.progress_pct}%)` }}
         </span>
       </div>
     </div>
 
-    <div v-if="appStore.latestLinkReports" class="link-results">
-      <div
-        v-for="(item, idx) in appStore.latestLinkReports"
-        :key="idx"
-        class="result-card"
-      >
-        <div class="result-top">
-          <div class="result-title-group">
-            <span class="result-label">{{ item.label }}</span>
-            <span class="result-endpoint mono">{{ formatHostPort(item.host_ip, item.port) }}</span>
-            <span class="tag mono">{{ formatLinkProtocol(item.protocol) }}</span>
-          </div>
-          <span
-            class="status-pill"
-            :class="item.reachable ? 'tone-excellent' : 'tone-failed'"
-          >
-            {{ item.reachable ? '可达' : '不可达' }}
-          </span>
-        </div>
-
-        <div class="result-metrics">
-          <div class="metric-box">
-            <span class="k">丢包 / 成功</span>
-            <span class="v mono">
-              {{ formatLossPct(item.loss_ratio) }} ({{ item.received }}/{{ item.sent }})
-            </span>
-          </div>
-          <div class="metric-box">
-            <span class="k">平均 RTT</span>
-            <span class="v mono">{{ formatMs(item.avg_rtt_ms) }}</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">最小 RTT</span>
-            <span class="v mono">{{ formatMs(item.min_rtt_ms) }}</span>
-          </div>
-          <div class="metric-box">
-            <span class="k">最大 RTT</span>
-            <span class="v mono">{{ formatMs(item.max_rtt_ms) }}</span>
-          </div>
-        </div>
-
-        <div v-if="firstError(item)" class="result-error mono">
-          {{ firstError(item) }}
-        </div>
-      </div>
-    </div>
+    <LinkReportView
+      v-if="appStore.latestLinkReports"
+      :reports="appStore.latestLinkReports"
+      :compact="appStore.isMobile"
+    />
 
     <div v-else class="link-empty">
       {{
@@ -263,26 +266,50 @@ function firstError(target: LinkTargetReport): string | null {
   font-size: 13px;
 }
 
+.target-col-heads,
+.target-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.5fr) 88px 110px minmax(120px, 1fr) 64px;
+  gap: 8px;
+  align-items: center;
+}
+
+.target-col-heads {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
 .targets-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.target-row {
-  display: grid;
-  grid-template-columns: minmax(110px, 1.1fr) minmax(140px, 1.3fr) 84px 104px minmax(130px, 1.2fr) auto;
-  gap: 8px;
-  align-items: center;
+.target-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.sni-placeholder {
-  color: var(--text-muted);
-  text-align: center;
-  padding: 6px 9px;
+.sni-subrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-muted);
   border: 1px dashed var(--border);
   border-radius: 6px;
-  background: var(--bg-muted);
+}
+
+.sni-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sni-subrow input {
+  flex: 1;
 }
 
 .params-row {
@@ -299,106 +326,25 @@ function firstError(target: LinkTargetReport): string | null {
   color: var(--text-secondary);
 }
 
-.link-actions {
+.all-ips-toggle {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }
 
 .progress-txt {
   font-size: 12px;
   color: var(--text-secondary);
-}
-
-.link-results {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.result-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.result-top {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.result-title-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.result-label {
-  font-weight: 700;
-  font-size: 14px;
-}
-
-.result-endpoint {
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
-.tag {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-}
-
-.status-pill {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 4px;
-}
-
-.result-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-}
-
-.metric-box {
-  background: var(--bg-muted);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.k {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.v {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.result-error {
-  font-size: 12px;
-  color: var(--danger);
-  background: var(--danger-soft);
-  border-radius: 5px;
-  padding: 6px 8px;
-  word-break: break-word;
 }
 
 .link-empty {
@@ -420,17 +366,22 @@ function firstError(target: LinkTargetReport): string | null {
   gap: 12px;
 }
 
-.link-page.mobile .target-row {
-  grid-template-columns: 1fr;
-  gap: 8px;
+.link-page.mobile .target-item {
   padding: 10px;
   background: var(--bg-muted);
   border: 1px solid var(--border);
   border-radius: 6px;
 }
 
-.link-page.mobile .sni-placeholder {
-  display: none;
+.link-page.mobile .target-row {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.link-page.mobile .sni-subrow {
+  flex-direction: column;
+  align-items: stretch;
+  background: var(--bg-surface);
 }
 
 .link-page.mobile .link-actions {
@@ -443,13 +394,5 @@ function firstError(target: LinkTargetReport): string | null {
   width: 100%;
   min-height: 46px;
   font-size: 16px;
-}
-
-.link-page.mobile .k {
-  font-size: 13px;
-}
-
-.link-page.mobile .v {
-  font-size: 15px;
 }
 </style>

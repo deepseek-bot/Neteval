@@ -968,12 +968,9 @@ async fn run_link_task(
     let tid_for_progress = task_id.clone();
 
     let probe_res = link_prober::run_link_probe(
-        &input.targets,
-        input.attempts_per_target,
-        input.timeout_ms,
-        input.max_concurrency,
+        &input,
         cancel.clone(),
-        move |done, total, target_report| {
+        move |done, total, desc| {
             let pct = 10u8.saturating_add(((done * 80) / total.max(1)) as u8);
             let _ = state_tx.send(AssessmentState::Running {
                 task_id: tid_for_progress.clone(),
@@ -981,7 +978,7 @@ async fn run_link_task(
                 progress_pct: pct.min(90),
                 live_point: None,
                 live_peer: None,
-                status_message: Some(format!("已完成 {done}/{total}: {}", target_report.label)),
+                status_message: Some(format!("已完成 {done}/{total}: {desc}")),
             });
         },
     )

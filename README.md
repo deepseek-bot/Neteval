@@ -17,7 +17,7 @@ NetEval 是一个轻量级的跨平台 NAT 画像与 P2P 联机可行性诊断�
   - 两端通过轻量级 WebSocket 信令房间配对交换候选地址，使用独立隔离的 IPv4 / IPv6 UDP Socket 进行同步打洞（IPv6 优先，回退 IPv4，等待配对期间每 15 秒发送 UDP 保活防止 NAT 映射老化）。
   - 打洞成功后在固定采样窗口内互发小包，实时绘制 RTT、P95、抖动与丢包曲线，并给出联机结论（`excellent` / `good` / `unstable` / `failed`）。
 - **公网/自有节点直连链路探测**：
-  - 针对指定 IPv4/IPv6 地址执行无状态 TCP 与 TLS+SNI 直连探测，绕过系统 DNS 污染且无需 ICMP/管理员权限，输出各节点可达性、丢包率及 min/avg/max 握手延迟。
+  - 支持直接填写域名（系统双栈 DNS 解析并分别探测 IPv4 / IPv6，可选遍历每协议栈最多 8 个解析 IP）或指定 IPv4/IPv6（跳过 DNS 直连，可独立指定 SNI），以无状态 TCP 或 TLS+SNI 方式逐步记录 DNS、TCP 建联、`ClientHello(SNI)` 与 `ServerHello` 耗时、协商套件与细粒度报错，无需 ICMP/管理员权限。
 - **无状态极简服务端**：单文件二进制运行，零数据库、零磁盘落盘、仅内存维护临时配对房间，适配 1C1G 低配 Linux VPS；客户端支持在本地保存历史检测报告与节点预设。
 - **多端覆盖**：提供 Windows 桌面 GUI、Android APK 以及 Windows / Linux 命令行客户端。
 
@@ -46,7 +46,7 @@ NetEval 是一个轻量级的跨平台 NAT 画像与 P2P 联机可行性诊断�
 
 - **NAT 体检**：切换至 **NAT 体检** 页签，选择“公共 STUN 初步判定”或填写自建服务器域名/IP 后使用“自建服务器精细判定”，点击 **开始体检**。
 - **P2P 打洞**：切换至 **P2P 打洞** 页签，选择协议并填写自建服务器域名/IP 与端口（默认 `ws://` 与 `34780`，也支持直接粘贴完整 `ws://host:port`）及相同的 **房间码**（4–16 位字母数字），点击 **开始测试** 即可查看实时打洞阶段与延迟折线图，结束后自动弹出报告详情。
-- **链路探测**：切换至 **链路探测** 页签，配置一个或多个公网/自有 IP 目标（支持 `TCP` 与 `TLS+SNI` 协议、自定义尝试次数/超时/并发），点击 **开始探测** 即可绕过系统 DNS 直连测出各目标的可达性、丢包率与握手 RTT。
+- **链路探测**：切换至 **链路探测** 页签，填写 `域名 / IP`、`端口`、`握手方式`（`TLS+SNI` / `TCP`）与可选备注（纯 IP 选 `TLS+SNI` 时按需展开 SNI 输入框），可选勾选 **遍历全部解析 IP**，点击 **开始探测** 后通过结果弹窗分行查看双栈 DNS IP、TCP/TLS 拆分延迟、握手分步状态与逐次明细。
 - **节点预设与策略**：可在 **高级设置** 中保存/套用节点预设、自定义探测端口（默认 `34778`/`34779`）以及切换打洞策略（`IPv6 优先` / `仅 IPv4` / `仅 IPv6`）；所有本地历史记录可在 **历史记录** 页签查看或删除。
 
 #### 2. 自建服务端部署（Linux VPS）
@@ -103,13 +103,14 @@ neteval-cli p2p \
   --echo-v6 <VPS_HOST>:34778
 ```
 
-**直连链路探测**（必须传入 IPv4 或 `[IPv6]` 字面量，绕过系统 DNS）：
+**直连链路探测**（支持域名双栈 DNS 解析，或指定 IPv4 / `[IPv6]` + `@SNI` 直连；加 `--all-ips` 可遍历每协议栈最多 8 个解析 IP）：
 
 ```bash
 neteval-cli link \
+  --target "CF-Domain=tls://cloudflare.com:443" \
   --target "CF-1.1.1.1=1.1.1.1:443@cloudflare.com" \
   --target "VPS-WS=198.51.100.10:34780" \
-  --attempts 5 --timeout-ms 3000 --concurrency 3
+  --attempts 5 --timeout-ms 3000 --concurrency 3 --all-ips
 ```
 
 **历史记录与 JSON 输出**：
@@ -159,7 +160,7 @@ NetEval is a lightweight, cross-platform diagnostic tool for NAT profiling and p
   - Pairs two peers over a stateless WebSocket signaling room, exchanges local/reflexive/global-IPv6 candidates, and runs simultaneous hole punching on isolated IPv4 and IPv6 sockets (IPv6-first with IPv4 fallback and 15s keepalives while waiting).
   - Streams small fixed-window probes after punch success to calculate RTT, P95, jitter, packet loss, live chart series, and an overall verdict (`excellent` / `good` / `unstable` / `failed`).
 - **Direct Link Prober**:
-  - Probes explicit IPv4/IPv6 targets over stateless TCP or TLS+SNI without system DNS resolution or ICMP/admin privileges, reporting reachability, loss ratio, and min/avg/max handshake RTT.
+  - Accepts domains (dual-stack DNS lookup with separate IPv4 / IPv6 probing and optional `--all-ips` / full-IP traversal up to 8 IPs per family) or explicit IPv4/IPv6 literals (skips DNS with optional explicit SNI), capturing step-by-step `DNS -> TCP -> ClientHello(SNI) -> ServerHello` timings, negotiated TLS version/cipher, and detailed socket/TLS Alert errors without ICMP or elevated privileges.
 - **Stateless Minimal Server**: Single static binary with no database and no disk persistence; fits easily on a 1C1G Linux VPS. Clients persist assessment history locally as JSON.
 - **Cross-Platform Clients**: Available as a Windows Desktop GUI, Android arm64 APK, and Windows / Linux CLI.
 
@@ -188,7 +189,7 @@ Prebuilt binaries are available on [GitHub Releases](https://github.com/deepseek
 
 - **NAT Check**: Open the **NAT 体检** tab, choose either public STUN initial check or self-hosted server detailed check (by entering a single server host/domain), and start the check.
 - **P2P Test**: Open the **P2P 打洞** tab on both devices, pick the signaling protocol (`ws://`), enter your server host/port (defaults to `34780`, or paste a full `ws://host:port` URL directly) and the same **room code** (4–16 alphanumeric characters), then start the test to monitor live hole-punching stages and the RTT/loss chart.
-- **Link Probe**: Open the **链路探测** tab, configure explicit IP targets (`TCP` or `TLS+SNI`), attempts, timeout, and concurrency, and start probing without relying on system DNS.
+- **Link Probe**: Open the **链路探测** tab, configure targets with 4 core fields (`Host / IP`, `Port`, `Mode`, optional `Remark`, plus on-demand SNI input when probing an IP over `TLS+SNI`), optionally enable full resolved-IP traversal, and view line-by-line dual-stack DNS records, handshake steps, and per-attempt details in the result modal.
 - **Presets, Strategy & History**: Save reusable server presets, customize probe ports (`34778`/`34779`), and choose the hole-punching strategy (`IPv6-first` / `IPv4-only` / `IPv6-only`) in **Advanced Settings**, and inspect or remove saved reports in the **History** tab.
 
 #### 2. Self-Hosted Server (Linux VPS)
@@ -245,13 +246,14 @@ neteval-cli p2p \
   --echo-v6 <VPS_HOST>:34778
 ```
 
-**Direct Link Probe** (requires explicit IPv4 or `[IPv6]` literals; bypasses system DNS):
+**Direct Link Probe** (supports domains with dual-stack DNS resolution or direct IPv4 / `[IPv6]` literals; pass `--all-ips` to probe up to 8 IPs per family):
 
 ```bash
 neteval-cli link \
+  --target "CF-Domain=tls://cloudflare.com:443" \
   --target "CF-1.1.1.1=1.1.1.1:443@cloudflare.com" \
   --target "VPS-WS=198.51.100.10:34780" \
-  --attempts 5 --timeout-ms 3000 --concurrency 3
+  --attempts 5 --timeout-ms 3000 --concurrency 3 --all-ips
 ```
 
 **History & JSON Output**:
