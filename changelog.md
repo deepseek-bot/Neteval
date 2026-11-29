@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.3] - 2026-11-29
+
+### Fixed
+- **Android Installer Cancellation Recovery (`apps/gui/src/stores/appState.ts`, `App.vue`, `AdvancedSettingsPanel.vue`)**: Stopped locking the update banner/settings controls in the disabled `installing` state after launching the Android package installer; automatically resets to `completed` with a resume prompt when returning to the foreground (`visibilitychange`), keeps `重新安装` / `继续安装` clickable whenever a cached installer path is present, and guards `retryInstallUpdate` against concurrent double clicks.
+
 ## [1.4.2] - 2026-11-29
 
 ### Added
