@@ -323,14 +323,15 @@ const lastCheckText = computed(() => {
           <button
             v-else-if="
               (appStore.updateProgress.stage === 'permission_required' ||
-                appStore.updateProgress.stage === 'completed') &&
+                appStore.updateProgress.stage === 'completed' ||
+                appStore.updateProgress.stage === 'installing') &&
               appStore.updateProgress.filePath
             "
             type="button"
             class="btn-sm btn-primary"
             @click="retryInstallUpdate"
           >
-            继续安装
+            {{ appStore.updateProgress.stage === 'installing' ? '重新安装' : '继续安装' }}
           </button>
           <button
             v-else-if="appStore.updateProgress.stage === 'installing'"

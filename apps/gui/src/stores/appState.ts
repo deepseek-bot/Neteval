@@ -467,6 +467,7 @@ let initialized = false;
 let countdownTimer: number | null = null;
 let unlistenFn: (() => void) | null = null;
 let unlistenUpdateFn: (() => void) | null = null;
+let installInvokePending = false;
 let lastRunningTaskId = '';
 let updateStartupTimer: number | null = null;
 let updatePollTimer: number | null = null;
@@ -667,12 +668,21 @@ export async function initStore(): Promise<void> {
     if (isAndroidUa && document.visibilityState === 'hidden' && isRunning()) {
       void cancelCurrent('android_background');
     }
-    if (
-      document.visibilityState === 'visible' &&
-      appStore.autoCheckUpdates &&
-      Date.now() - appStore.lastUpdateCheckAt >= AUTO_CHECK_INTERVAL_MS
-    ) {
-      void checkForUpdates(true);
+    if (document.visibilityState === 'visible') {
+      if (
+        appStore.updateProgress.stage === 'installing' &&
+        appStore.updateProgress.filePath
+      ) {
+        appStore.updateProgress.active = false;
+        appStore.updateProgress.stage = 'completed';
+        appStore.updateProgress.message = '安装包已就绪，如未完成可点击「继续安装」';
+      }
+      if (
+        appStore.autoCheckUpdates &&
+        Date.now() - appStore.lastUpdateCheckAt >= AUTO_CHECK_INTERVAL_MS
+      ) {
+        void checkForUpdates(true);
+      }
     }
   };
   document.addEventListener('visibilitychange', visibilityListener);
@@ -741,7 +751,7 @@ export function disposeStore(): void {
 
 function handleUpdateProgress(ev: UpdateProgressEvent): void {
   appStore.updateProgress.active =
-    ev.stage === 'downloading' || ev.stage === 'verifying' || ev.stage === 'installing';
+    ev.stage === 'downloading' || ev.stage === 'verifying';
   appStore.updateProgress.stage = ev.stage;
   appStore.updateProgress.downloadedBytes = ev.downloadedBytes;
   appStore.updateProgress.totalBytes = ev.totalBytes;
@@ -813,7 +823,7 @@ export async function openUpdateDownload(): Promise<void> {
     return;
   }
   const { stage } = appStore.updateProgress;
-  if (stage === 'downloading' || stage === 'verifying' || stage === 'installing') {
+  if (stage === 'downloading' || stage === 'verifying') {
     return;
   }
 
@@ -848,7 +858,8 @@ export async function openUpdateDownload(): Promise<void> {
 
 export async function retryInstallUpdate(): Promise<void> {
   const filePath = appStore.updateProgress.filePath;
-  if (!filePath) return;
+  if (!filePath || installInvokePending) return;
+  installInvokePending = true;
   appStore.errorNotice = '';
   try {
     const res = await installDownloadedUpdate(filePath);
@@ -860,6 +871,8 @@ export async function retryInstallUpdate(): Promise<void> {
     appStore.updateProgress.error = msg;
     appStore.updateProgress.message = msg;
     appStore.errorNotice = msg;
+  } finally {
+    installInvokePending = false;
   }
 }
 
