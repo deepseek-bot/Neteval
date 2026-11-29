@@ -533,7 +533,7 @@ where
 
     let reports: Vec<LinkTargetReport> = prepared
         .into_iter()
-        .zip(per_target_results.into_iter())
+        .zip(per_target_results)
         .map(|(prep, ip_slots)| {
             let ip_results: Vec<LinkIpProbeResult> =
                 ip_slots.into_iter().flatten().collect();
@@ -994,7 +994,7 @@ async fn perform_tls_hello(
     match content_type {
         // TLS Handshake record
         0x16 => {
-            if ver_major != 0x03 || rec_len < 4 || rec_len > 16384 {
+            if ver_major != 0x03 || !(4..=16384).contains(&rec_len) {
                 let sh_elapsed = sh_start.elapsed().as_secs_f32() * 1000.0;
                 let msg = format!(
                     "invalid tls handshake record (ver=0x{:02x}{:02x}, len={rec_len})",
