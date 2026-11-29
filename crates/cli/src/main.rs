@@ -1,16 +1,18 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use client_core::link_prober::is_valid_hostname;
 use client_core::logger;
 use client_core::orchestrator::Orchestrator;
 use protocol::{
     AssessmentReport, AssessmentState, DEFAULT_LINK_ATTEMPTS, DEFAULT_LINK_CONCURRENCY,
     DEFAULT_LINK_TIMEOUT_MS, DEFAULT_PACKET_RATE_HZ, DEFAULT_PUBLIC_STUN_SERVERS,
-    DEFAULT_PUNCH_TIMEOUT_MS, DEFAULT_WINDOW_SECS, IpFamily, LinkProtocol, LinkTarget,
-    LinkTaskInput, NatFiltering, NatMapping, NatStatus, NatTaskInput, P2pLatencyTier,
-    P2pStabilityGrade, P2pTaskInput, P2pVerdict, ProbeError, PunchStrategy, ROOM_WAIT_TTL_SECS,
+    DEFAULT_PUNCH_TIMEOUT_MS, DEFAULT_WINDOW_SECS, IpFamily, LinkProtocol, LinkStepName,
+    LinkStepStatus, LinkTarget, LinkTaskInput, NatFiltering, NatMapping, NatStatus, NatTaskInput,
+    P2pLatencyTier, P2pStabilityGrade, P2pTaskInput, P2pVerdict, ProbeError, PunchStrategy,
+    ROOM_WAIT_TTL_SECS,
 };
 
 #[derive(Debug, Parser)]
@@ -157,7 +159,7 @@ struct NatArgs {
 
 #[derive(Debug, Args)]
 struct LinkArgs {
-    /// Target endpoint spec: [LABEL=]IP:PORT[@SNI] (repeatable, e.g. CF=1.1.1.1:443@cloudflare.com)
+    /// Target spec: [LABEL=][tls://]HOST:PORT[@SNI] (e.g. tls://cloudflare.com:443, CF=1.1.1.1:443@cloudflare.com)
     #[arg(long = "target", required = true)]
     targets: Vec<String>,
 
@@ -169,9 +171,13 @@ struct LinkArgs {
     #[arg(long, default_value_t = DEFAULT_LINK_TIMEOUT_MS)]
     timeout_ms: u64,
 
-    /// Maximum concurrent target probes (1..=5)
+    /// Maximum concurrent probes (1..=5)
     #[arg(long, default_value_t = DEFAULT_LINK_CONCURRENCY)]
     concurrency: u32,
+
+    /// Probe all resolved IPv4/IPv6 addresses per domain (up to 8 per family)
+    #[arg(long, default_value_t = false)]
+    all_ips: bool,
 }
 
 #[derive(Debug, Args)]
@@ -305,17 +311,25 @@ fn parse_link_target_spec(spec: &str) -> Result<LinkTarget, ProbeError> {
         return Err(ProbeError::InvalidInput("empty --target spec".into()));
     }
 
-    let (custom_label, addr_part) = match trimmed.split_once('=') {
-        Some((lbl, rest)) => {
+    let (label, rest) = match trimmed.split_once('=') {
+        Some((lbl, addr_rest)) => {
             let lbl = lbl.trim();
             if lbl.is_empty() {
                 return Err(ProbeError::InvalidInput(format!(
                     "empty label in --target {spec:?}"
                 )));
             }
-            (Some(lbl.to_string()), rest.trim())
+            (lbl.to_string(), addr_rest.trim())
         }
-        None => (None, trimmed),
+        None => (String::new(), trimmed),
+    };
+
+    let (tls_prefix, addr_part) = if let Some(stripped) = rest.strip_prefix("tls://") {
+        (true, stripped.trim())
+    } else if let Some(stripped) = rest.strip_prefix("tcp://") {
+        (false, stripped.trim())
+    } else {
+        (false, rest)
     };
 
     let (endpoint, protocol) = match addr_part.split_once('@') {
@@ -329,24 +343,54 @@ fn parse_link_target_spec(spec: &str) -> Result<LinkTarget, ProbeError> {
             (
                 ep.trim(),
                 LinkProtocol::TlsSni {
-                    sni: sni.to_string(),
+                    sni: Some(sni.to_string()),
                 },
             )
         }
-        None => (addr_part, LinkProtocol::Tcp),
+        None => (
+            addr_part,
+            if tls_prefix {
+                LinkProtocol::TlsSni { sni: None }
+            } else {
+                LinkProtocol::Tcp
+            },
+        ),
     };
 
-    let socket_addr: SocketAddr = endpoint.parse().map_err(|err| {
-        ProbeError::InvalidInput(format!(
-            "invalid target endpoint {endpoint:?} (must be IPv4:PORT or [IPv6]:PORT): {err}"
-        ))
-    })?;
+    let (host, port) = if let Ok(socket_addr) = endpoint.parse::<SocketAddr>() {
+        (socket_addr.ip().to_string(), socket_addr.port())
+    } else {
+        let (host_part, port_part) = endpoint.rsplit_once(':').ok_or_else(|| {
+            ProbeError::InvalidInput(format!(
+                "invalid target endpoint {endpoint:?} (must be HOST:PORT, IPv4:PORT, or [IPv6]:PORT)"
+            ))
+        })?;
+        let host_clean = host_part.trim();
+        let port: u16 = port_part.trim().parse().map_err(|err| {
+            ProbeError::InvalidInput(format!("invalid port in {endpoint:?}: {err}"))
+        })?;
+        if port == 0 {
+            return Err(ProbeError::InvalidInput(format!(
+                "port must be 1..=65535 in {endpoint:?}"
+            )));
+        }
+        if host_clean.contains(':') || host_clean.parse::<IpAddr>().is_ok() {
+            return Err(ProbeError::InvalidInput(format!(
+                "invalid IPv6 endpoint {endpoint:?} (wrap IPv6 address in [..]:PORT)"
+            )));
+        }
+        if !is_valid_hostname(host_clean) {
+            return Err(ProbeError::InvalidInput(format!(
+                "invalid hostname {host_clean:?} in --target {spec:?}"
+            )));
+        }
+        (host_clean.trim_end_matches('.').to_string(), port)
+    };
 
-    let label = custom_label.unwrap_or_else(|| endpoint.to_string());
     Ok(LinkTarget {
         label,
-        host_ip: socket_addr.ip().to_string(),
-        port: socket_addr.port(),
+        host,
+        port,
         protocol,
     })
 }
@@ -369,6 +413,7 @@ async fn run_link_command(orchestrator: Orchestrator, args: LinkArgs, json: bool
         attempts_per_target: args.attempts,
         timeout_ms: args.timeout_ms,
         max_concurrency: args.concurrency,
+        probe_all_ips: args.all_ips,
     };
 
     let mut rx = orchestrator.subscribe();
@@ -656,37 +701,135 @@ fn print_report(report: &AssessmentReport, json: bool) {
         for t in links {
             let proto = match &t.protocol {
                 LinkProtocol::Tcp => "tcp".to_string(),
-                LinkProtocol::TlsSni { sni } => format!("tls_sni({sni})"),
+                LinkProtocol::TlsSni { sni: Some(s) } => format!("tls_sni({s})"),
+                LinkProtocol::TlsSni { sni: None } => format!("tls_sni({})", t.host),
             };
-            let avg = t
-                .avg_rtt_ms
-                .map(|v| format!("{v:.2}ms"))
-                .unwrap_or_else(|| "-".into());
-            let min = t
-                .min_rtt_ms
-                .map(|v| format!("{v:.2}ms"))
-                .unwrap_or_else(|| "-".into());
-            let max = t
-                .max_rtt_ms
-                .map(|v| format!("{v:.2}ms"))
-                .unwrap_or_else(|| "-".into());
+            let title = if t.label.trim().is_empty() {
+                format!("{}:{}", t.host, t.port)
+            } else {
+                format!("{} ({}:{})", t.label, t.host, t.port)
+            };
+            let status = if !t.reachable {
+                "unreachable"
+            } else if t.received < t.sent {
+                "partial"
+            } else {
+                "reachable"
+            };
+            println!("  Target: {title} | {proto} | {status}");
             println!(
-                "  - {} ({}:{}, {}) reachable={} ok={}/{} loss={:.1}% avg={} min={} max={}",
-                t.label,
-                t.host_ip,
-                t.port,
-                proto,
-                t.reachable,
+                "    Summary: ok={}/{} loss={:.1}% avg={} min={} max={}",
                 t.received,
                 t.sent,
                 t.loss_ratio * 100.0,
-                avg,
-                min,
-                max
+                t.avg_rtt_ms
+                    .map(|v| format!("{v:.2}ms"))
+                    .unwrap_or_else(|| "-".into()),
+                t.min_rtt_ms
+                    .map(|v| format!("{v:.2}ms"))
+                    .unwrap_or_else(|| "-".into()),
+                t.max_rtt_ms
+                    .map(|v| format!("{v:.2}ms"))
+                    .unwrap_or_else(|| "-".into())
             );
-            for s in &t.samples {
-                if let Some(err) = &s.error {
-                    println!("      #{} error={err}", s.seq);
+            if let Some(dns) = &t.dns {
+                let dns_ms = dns
+                    .elapsed_ms
+                    .map(|v| format!("{v:.2}ms"))
+                    .unwrap_or_else(|| "-".into());
+                println!("    DNS ({dns_ms}):");
+                if let Some(err) = &dns.error {
+                    println!("      Error: {err}");
+                }
+                if dns.ipv4_addrs.is_empty() {
+                    println!("      IPv4 (A): (none)");
+                } else {
+                    for ip in &dns.ipv4_addrs {
+                        println!("      IPv4 (A): {ip}");
+                    }
+                }
+                if dns.ipv6_addrs.is_empty() {
+                    println!("      IPv6 (AAAA): (none)");
+                } else {
+                    for ip in &dns.ipv6_addrs {
+                        println!("      IPv6 (AAAA): {ip}");
+                    }
+                }
+            }
+            for ip_res in &t.ip_results {
+                let fam = format_ip_family(ip_res.ip_family).to_uppercase();
+                if !ip_res.probed {
+                    println!("    [{fam}] {}:{} -> not probed", ip_res.ip, t.port);
+                    continue;
+                }
+                let ip_status = if !ip_res.reachable {
+                    "unreachable"
+                } else if ip_res.received < ip_res.sent {
+                    "partial"
+                } else {
+                    "reachable"
+                };
+                println!(
+                    "    [{fam}] {}:{} -> {ip_status} | ok={}/{} loss={:.1}% avg={} tcp={} tls={}",
+                    ip_res.ip,
+                    t.port,
+                    ip_res.received,
+                    ip_res.sent,
+                    ip_res.loss_ratio * 100.0,
+                    ip_res
+                        .avg_rtt_ms
+                        .map(|v| format!("{v:.2}ms"))
+                        .unwrap_or_else(|| "-".into()),
+                    ip_res
+                        .avg_tcp_rtt_ms
+                        .map(|v| format!("{v:.2}ms"))
+                        .unwrap_or_else(|| "-".into()),
+                    ip_res
+                        .avg_tls_rtt_ms
+                        .map(|v| format!("{v:.2}ms"))
+                        .unwrap_or_else(|| "-".into())
+                );
+                if ip_res.tls_version.is_some() || ip_res.tls_cipher.is_some() {
+                    println!(
+                        "      TLS: {} / {}",
+                        ip_res.tls_version.as_deref().unwrap_or("-"),
+                        ip_res.tls_cipher.as_deref().unwrap_or("-")
+                    );
+                }
+                for s in &ip_res.samples {
+                    let rtt_str = s
+                        .rtt_ms
+                        .map(|v| format!("{v:.2}ms"))
+                        .unwrap_or_else(|| "failed".into());
+                    println!("      Attempt #{}: {rtt_str}", s.seq);
+                    for st in &s.steps {
+                        let name = match st.step {
+                            LinkStepName::Dns => "DNS",
+                            LinkStepName::TcpConnect => "TCP",
+                            LinkStepName::TlsClientHello => "ClientHello",
+                            LinkStepName::TlsServerHello => "ServerHello",
+                        };
+                        let icon = match st.status {
+                            LinkStepStatus::Ok => "OK",
+                            LinkStepStatus::Failed => "FAIL",
+                            LinkStepStatus::Skipped => "SKIP",
+                        };
+                        let ms = st
+                            .elapsed_ms
+                            .map(|v| format!(" {v:.2}ms"))
+                            .unwrap_or_default();
+                        let info = st
+                            .error
+                            .as_deref()
+                            .or(st.detail.as_deref())
+                            .unwrap_or("");
+                        println!("        - [{icon}] {name}{ms}: {info}");
+                    }
+                    if s.steps.is_empty() {
+                        if let Some(err) = &s.error {
+                            println!("        - Error: {err}");
+                        }
+                    }
                 }
             }
         }
@@ -773,30 +916,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_link_target_spec_handles_tcp_tls_label_and_ipv6() {
+    fn parse_link_target_spec_handles_domain_tcp_tls_label_and_ipv6() {
         let tcp = parse_link_target_spec("127.0.0.1:8080").unwrap();
-        assert_eq!(tcp.label, "127.0.0.1:8080");
-        assert_eq!(tcp.host_ip, "127.0.0.1");
+        assert_eq!(tcp.label, "");
+        assert_eq!(tcp.host, "127.0.0.1");
         assert_eq!(tcp.port, 8080);
         assert_eq!(tcp.protocol, LinkProtocol::Tcp);
 
+        let domain_tls = parse_link_target_spec("CF=tls://cloudflare.com:443").unwrap();
+        assert_eq!(domain_tls.label, "CF");
+        assert_eq!(domain_tls.host, "cloudflare.com");
+        assert_eq!(domain_tls.port, 443);
+        assert_eq!(domain_tls.protocol, LinkProtocol::TlsSni { sni: None });
+
         let tls = parse_link_target_spec("CF-1.1.1.1=1.1.1.1:443@cloudflare.com").unwrap();
         assert_eq!(tls.label, "CF-1.1.1.1");
-        assert_eq!(tls.host_ip, "1.1.1.1");
+        assert_eq!(tls.host, "1.1.1.1");
         assert_eq!(tls.port, 443);
         assert_eq!(
             tls.protocol,
             LinkProtocol::TlsSni {
-                sni: "cloudflare.com".into()
+                sni: Some("cloudflare.com".into())
             }
         );
 
         let v6 = parse_link_target_spec("CF-v6=[2606:4700:4700::1111]:443@cloudflare.com").unwrap();
         assert_eq!(v6.label, "CF-v6");
-        assert_eq!(v6.host_ip, "2606:4700:4700::1111");
+        assert_eq!(v6.host, "2606:4700:4700::1111");
         assert_eq!(v6.port, 443);
 
-        assert!(parse_link_target_spec("cloudflare.com:443").is_err());
+        assert!(parse_link_target_spec("999.999.999.999:443").is_err());
         assert!(parse_link_target_spec("=1.1.1.1:443").is_err());
         assert!(parse_link_target_spec("1.1.1.1:443@").is_err());
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.1] - 2026-11-29
+
+### Added
+- **Dual-Stack Domain Resolution & Full-IP Traversal (`crates/protocol`, `crates/client-core/src/link_prober.rs`, `crates/cli`, `apps/gui`)**: Added optional domain input to Direct Link Prober with dual-stack DNS lookup (listing all resolved A / AAAA records and probing IPv4 and IPv6 separately), plus `probe_all_ips` / `--all-ips` (capped at `MAX_LINK_IPS_PER_FAMILY = 8` per family) while keeping 1 IP per family as the fast default.
+- **Step-by-Step Handshake & TLS Diagnostics (`link_prober.rs`, `protocol`)**: Recorded per-attempt handshake steps (`TcpConnect`, `TlsClientHello`, `TlsServerHello`) with TCP vs TLS RTT split, parsed TLS 1.2 / 1.3 version and cipher suite from `ServerHello`, human-readable RFC TLS Alert codes, and EOF/RST/timeout classifications; kept backward compatibility with v1.4.0 saved reports (`#[serde(alias = "host_ip")]` and optional `label`).
+
+### Changed
+- **Simplified 4-Column Target Form & Multi-Line Modal Report (`apps/gui`, `crates/cli`)**: Reduced Link Prober targets to 4 main fields (`host`, `port`, `mode`, optional `label`) with paste auto-extraction and an on-demand SNI input only for IP + `TLS+SNI`; added `LinkReportView.vue` shared by `LinkView.vue` and `ResultModal.vue` with structured line-by-line DNS, dual-stack IP, step trace, error output, and one-click plain-text copy.
+
 ## [1.4.0] - 2026-11-28
 
 ### Added

@@ -33,6 +33,7 @@ pub const DEFAULT_LINK_CONCURRENCY: u32 = 3;
 pub const MIN_LINK_CONCURRENCY: u32 = 1;
 pub const MAX_LINK_CONCURRENCY: u32 = 5;
 pub const MAX_LINK_TARGETS: usize = 64;
+pub const MAX_LINK_IPS_PER_FAMILY: usize = 8;
 
 pub const DEFAULT_PUBLIC_STUN_SERVERS: &[&str] = &[
     "stun.qq.com:3478",
@@ -446,13 +447,18 @@ pub struct P2pReport {
 #[serde(rename_all = "snake_case")]
 pub enum LinkProtocol {
     Tcp,
-    TlsSni { sni: String },
+    TlsSni {
+        #[serde(default)]
+        sni: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkTarget {
+    #[serde(default)]
     pub label: String,
-    pub host_ip: String,
+    #[serde(alias = "host_ip")]
+    pub host: String,
     pub port: u16,
     pub protocol: LinkProtocol,
 }
@@ -466,6 +472,77 @@ pub struct LinkTaskInput {
     pub timeout_ms: u64,
     #[serde(default = "default_link_concurrency")]
     pub max_concurrency: u32,
+    #[serde(default)]
+    pub probe_all_ips: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStepName {
+    Dns,
+    TcpConnect,
+    TlsClientHello,
+    TlsServerHello,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStepStatus {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkHandshakeStep {
+    pub step: LinkStepName,
+    pub status: LinkStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkDnsResolution {
+    pub queried_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<f32>,
+    #[serde(default)]
+    pub ipv4_addrs: Vec<String>,
+    #[serde(default)]
+    pub ipv6_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkIpProbeResult {
+    pub ip: String,
+    pub ip_family: IpFamily,
+    pub probed: bool,
+    pub reachable: bool,
+    pub sent: u32,
+    pub received: u32,
+    pub loss_ratio: f32,
+    #[serde(default)]
+    pub avg_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub min_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub max_rtt_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_tcp_rtt_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_tls_rtt_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cipher: Option<String>,
+    #[serde(default)]
+    pub samples: Vec<LinkSample>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -476,15 +553,29 @@ pub struct LinkSample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_rtt_ms: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_rtt_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cipher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<LinkHandshakeStep>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinkTargetReport {
+    #[serde(default)]
     pub label: String,
-    pub host_ip: String,
+    #[serde(alias = "host_ip")]
+    pub host: String,
     pub port: u16,
     pub protocol: LinkProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<LinkDnsResolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip_results: Vec<LinkIpProbeResult>,
     pub reachable: bool,
     pub sent: u32,
     pub received: u32,
@@ -643,17 +734,51 @@ mod tests {
 
     #[test]
     fn link_probe_types_roundtrip_and_defaults() {
-        let raw_input = r#"{
+        let raw_legacy_input = r#"{
             "targets": [
                 {"label": "cf", "host_ip": "1.1.1.1", "port": 443, "protocol": {"tls_sni": {"sni": "cloudflare.com"}}},
-                {"label": "vps", "host_ip": "198.51.100.1", "port": 34780, "protocol": "tcp"}
+                {"label": "vps", "host_ip": "198.51.100.1", "port": 34780, "protocol": "tcp"},
+                {"host": "example.com", "port": 443, "protocol": {"tls_sni": {}}}
             ]
         }"#;
-        let input: LinkTaskInput = serde_json::from_str(raw_input).unwrap();
+        let input: LinkTaskInput = serde_json::from_str(raw_legacy_input).unwrap();
         assert_eq!(input.attempts_per_target, DEFAULT_LINK_ATTEMPTS);
         assert_eq!(input.timeout_ms, DEFAULT_LINK_TIMEOUT_MS);
         assert_eq!(input.max_concurrency, DEFAULT_LINK_CONCURRENCY);
-        assert_eq!(input.targets.len(), 2);
+        assert!(!input.probe_all_ips);
+        assert_eq!(input.targets.len(), 3);
+        assert_eq!(input.targets[0].host, "1.1.1.1");
+        assert_eq!(input.targets[2].label, "");
+        assert_eq!(
+            input.targets[2].protocol,
+            LinkProtocol::TlsSni { sni: None }
+        );
+
+        let legacy_report_json = r#"{
+            "report_id": "link_legacy",
+            "created_unix_ms": 888,
+            "link_reports": [
+                {
+                    "label": "cf",
+                    "host_ip": "1.1.1.1",
+                    "port": 443,
+                    "protocol": {"tls_sni": {"sni": "cloudflare.com"}},
+                    "reachable": true,
+                    "sent": 1,
+                    "received": 1,
+                    "loss_ratio": 0.0,
+                    "avg_rtt_ms": 12.0,
+                    "min_rtt_ms": 12.0,
+                    "max_rtt_ms": 12.0,
+                    "samples": [{"seq": 1, "rtt_ms": 12.0, "tcp_rtt_ms": 4.0}]
+                }
+            ]
+        }"#;
+        let legacy_parsed: AssessmentReport = serde_json::from_str(legacy_report_json).unwrap();
+        let legacy_links = legacy_parsed.link_reports.unwrap();
+        assert_eq!(legacy_links[0].host, "1.1.1.1");
+        assert!(legacy_links[0].dns.is_none());
+        assert!(legacy_links[0].ip_results.is_empty());
 
         let report = AssessmentReport {
             report_id: "link_1".into(),
@@ -662,11 +787,68 @@ mod tests {
             p2p_report: None,
             link_reports: Some(vec![LinkTargetReport {
                 label: "cf".into(),
-                host_ip: "1.1.1.1".into(),
+                host: "cloudflare.com".into(),
                 port: 443,
                 protocol: LinkProtocol::TlsSni {
-                    sni: "cloudflare.com".into(),
+                    sni: Some("cloudflare.com".into()),
                 },
+                dns: Some(LinkDnsResolution {
+                    queried_host: "cloudflare.com".into(),
+                    elapsed_ms: Some(3.2),
+                    ipv4_addrs: vec!["104.16.132.229".into()],
+                    ipv6_addrs: vec!["2606:4700::6810:84e5".into()],
+                    error: None,
+                }),
+                ip_results: vec![LinkIpProbeResult {
+                    ip: "104.16.132.229".into(),
+                    ip_family: IpFamily::Ipv4,
+                    probed: true,
+                    reachable: true,
+                    sent: 2,
+                    received: 2,
+                    loss_ratio: 0.0,
+                    avg_rtt_ms: Some(12.5),
+                    min_rtt_ms: Some(10.0),
+                    max_rtt_ms: Some(15.0),
+                    avg_tcp_rtt_ms: Some(4.5),
+                    avg_tls_rtt_ms: Some(8.0),
+                    tls_version: Some("TLS 1.3".into()),
+                    tls_cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                    samples: vec![
+                        LinkSample {
+                            seq: 1,
+                            rtt_ms: Some(10.0),
+                            tcp_rtt_ms: Some(4.0),
+                            tls_rtt_ms: Some(6.0),
+                            tls_version: Some("TLS 1.3".into()),
+                            tls_cipher: Some("TLS_AES_128_GCM_SHA256".into()),
+                            error: None,
+                            steps: vec![
+                                LinkHandshakeStep {
+                                    step: LinkStepName::TcpConnect,
+                                    status: LinkStepStatus::Ok,
+                                    elapsed_ms: Some(4.0),
+                                    detail: Some("已连接 104.16.132.229:443".into()),
+                                    error: None,
+                                },
+                                LinkHandshakeStep {
+                                    step: LinkStepName::TlsClientHello,
+                                    status: LinkStepStatus::Ok,
+                                    elapsed_ms: Some(0.1),
+                                    detail: Some("已发送 ClientHello (SNI=cloudflare.com)".into()),
+                                    error: None,
+                                },
+                                LinkHandshakeStep {
+                                    step: LinkStepName::TlsServerHello,
+                                    status: LinkStepStatus::Ok,
+                                    elapsed_ms: Some(5.9),
+                                    detail: Some("TLS 1.3 / TLS_AES_128_GCM_SHA256".into()),
+                                    error: None,
+                                },
+                            ],
+                        },
+                    ],
+                }],
                 reachable: true,
                 sent: 2,
                 received: 2,
@@ -679,13 +861,11 @@ mod tests {
                         seq: 1,
                         rtt_ms: Some(10.0),
                         tcp_rtt_ms: Some(4.0),
+                        tls_rtt_ms: Some(6.0),
+                        tls_version: Some("TLS 1.3".into()),
+                        tls_cipher: Some("TLS_AES_128_GCM_SHA256".into()),
                         error: None,
-                    },
-                    LinkSample {
-                        seq: 2,
-                        rtt_ms: Some(15.0),
-                        tcp_rtt_ms: Some(5.0),
-                        error: None,
+                        steps: Vec::new(),
                     },
                 ],
             }]),

@@ -152,14 +152,15 @@
   - `unreachable`：所有探测节点均不可达。
   - 无状态、自建自毁临时 Socket（同一轮测试严格复用同一个本地 UDP Socket），严禁在节点不可达时误判 NAT 类型。
 
-### 4.5 `C5` 链路探测（`v1.3` 预留，仅 `C1` 调用）
+### 4.5 `C5` 链路探测（`v1.4` 落地、`v1.4.x` 双栈与分步诊断增强，仅 `C1` 调用）
 
-- **输入**：`run_link_probe(targets[], attempts_per_target, timeout_ms, max_concurrency, cancel)`
-  - `targets[]`：`label`、`host_ip`、`port`、`protocol: tcp | tls_sni(sni)`
+- **输入**：`run_link_probe(input: LinkTaskInput, cancel, on_progress)`
+  - `targets[]`：`label`（可选备注）、`host`（域名 / IPv4 / IPv6，`#[serde(alias = "host_ip")]` 兼容旧字段）、`port`、`protocol: tcp | tls_sni(sni?: string)`（域名留空默认取域名作 SNI；纯 IP 必传显式 SNI）
   - `attempts_per_target`：`1..=20`
   - `max_concurrency`：`1..=5`
-- **输出**：`LinkTargetReport[]`（每目标含 `reachable`、`loss_ratio`、`avg_rtt_ms?`、`min_rtt_ms?`、`max_rtt_ms?`、`samples[]`）
-- **约束**：无状态，直连指定 `host_ip` 绕过系统 DNS，禁用 ICMP；单目标失败不中断其他目标。
+  - `probe_all_ips`：`bool`（默认 `false`，每协议栈测第 1 个 IP；`true` 时每协议栈最多测 `8` 个 IP）
+- **输出**：`LinkTargetReport[]`（每目标含 `dns?` 双栈解析详情、`ip_results[]` 各 IP 独立统计、`reachable`、`loss_ratio`、`avg/min/max_rtt_ms?`、`samples[]` 含 `tcp_rtt_ms` / `tls_rtt_ms` / `tls_version` / `tls_cipher` 与逐步骤 `steps[]`）
+- **约束**：无状态；指定 IP 直连时跳过 DNS，指定域名时执行系统双栈 DNS 解析并分别探测 IPv4 / IPv6；禁用 ICMP；单目标或单 IP 失败不中断其他目标。
 
 ### 4.6 `C6` 本地存储（`v1.0`/`v1.2`，仅 `C1` 调用）
 

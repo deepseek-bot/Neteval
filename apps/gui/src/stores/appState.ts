@@ -45,8 +45,10 @@ import {
   formatHostPort,
   formatProbeError,
   generateRoomCode,
+  isIpLiteral,
   isIpv4Literal,
   isIpv6Literal,
+  isValidDomainOrIp,
   normalizeHost,
   parseServerPaste,
   validateRoomCode,
@@ -57,7 +59,7 @@ const PREFS_KEY = 'neteval_gui_prefs_v1';
 
 export interface LinkFormTarget {
   label: string;
-  host_ip: string;
+  host: string;
   port: number;
   mode: 'tcp' | 'tls_sni';
   sni: string;
@@ -88,6 +90,7 @@ interface StoredPrefs {
     attempts_per_target: number;
     timeout_ms: number;
     max_concurrency: number;
+    probe_all_ips: boolean;
   };
   update?: {
     autoCheckUpdates: boolean;
@@ -99,15 +102,15 @@ interface StoredPrefs {
 function defaultLinkTargets(): LinkFormTarget[] {
   return [
     {
-      label: 'Cloudflare 1.1.1.1',
-      host_ip: '1.1.1.1',
+      label: 'Cloudflare 双栈',
+      host: 'cloudflare.com',
       port: 443,
       mode: 'tls_sni',
-      sni: 'cloudflare.com',
+      sni: '',
     },
     {
-      label: 'Cloudflare 1.0.0.1',
-      host_ip: '1.0.0.1',
+      label: 'Cloudflare 直连 IP',
+      host: '1.1.1.1',
       port: 443,
       mode: 'tls_sni',
       sni: 'cloudflare.com',
@@ -149,6 +152,7 @@ function defaultPrefs(): StoredPrefs {
       attempts_per_target: 5,
       timeout_ms: 3000,
       max_concurrency: 3,
+      probe_all_ips: false,
     },
     update: {
       autoCheckUpdates: true,
@@ -339,9 +343,15 @@ function loadPrefs(): StoredPrefs {
               .map((item): LinkFormTarget | null => {
                 if (!item || typeof item !== 'object') return null;
                 const obj = item as Record<string, unknown>;
+                const hostVal =
+                  typeof obj.host === 'string'
+                    ? obj.host
+                    : typeof obj.host_ip === 'string'
+                      ? obj.host_ip
+                      : '';
                 return {
                   label: typeof obj.label === 'string' ? obj.label : '',
-                  host_ip: typeof obj.host_ip === 'string' ? obj.host_ip : '',
+                  host: hostVal,
                   port: validPortOr(obj.port, 443),
                   mode: obj.mode === 'tcp' ? 'tcp' : 'tls_sni',
                   sni: typeof obj.sni === 'string' ? obj.sni : '',
@@ -355,6 +365,7 @@ function loadPrefs(): StoredPrefs {
         ),
         timeout_ms: Math.min(15000, Math.max(500, Number(rawLink.timeout_ms) || 3000)),
         max_concurrency: Math.min(5, Math.max(1, Number(rawLink.max_concurrency) || 3)),
+        probe_all_ips: Boolean(rawLink.probe_all_ips),
       },
       update: {
         autoCheckUpdates:
@@ -405,6 +416,7 @@ export const appStore = reactive({
 
   latestNatReport: null as NatReport | null,
   latestP2pReport: null as AssessmentReport | null,
+  latestLinkReport: null as AssessmentReport | null,
   latestLinkReports: null as LinkTargetReport[] | null,
   modalReport: null as AssessmentReport | null,
   history: [] as ReportSummary[],
@@ -422,6 +434,7 @@ export const appStore = reactive({
     attempts_per_target: 5,
     timeout_ms: 3000,
     max_concurrency: 3,
+    probe_all_ips: false,
   },
 
   appVersion: normalizeVersion(pkg.version),
@@ -452,6 +465,7 @@ function resetForNewTask(taskId: string): void {
     appStore.livePeer = null;
     appStore.latestP2pReport = null;
   } else if (taskId.startsWith('link_')) {
+    appStore.latestLinkReport = null;
     appStore.latestLinkReports = null;
   }
 }
@@ -584,6 +598,7 @@ function handleStateUpdate(state: AssessmentState): void {
       }
     }
     if (report.link_reports) {
+      appStore.latestLinkReport = report;
       appStore.latestLinkReports = report.link_reports;
     }
     appStore.modalReport = report;
@@ -997,7 +1012,7 @@ export function addLinkTarget(): void {
   }
   appStore.linkForm.targets.push({
     label: '',
-    host_ip: '',
+    host: '',
     port: 443,
     mode: 'tls_sni',
     sni: '',
@@ -1029,36 +1044,42 @@ export async function runLinkTest(): Promise<void> {
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const label = row.label.trim();
-    const ip = normalizeHost(row.host_ip);
+    const host = normalizeHost(row.host).replace(/\.+$/, '');
+    const display = label || host || `第 ${i + 1} 个目标`;
     const port = Number(row.port);
-    if (!label) {
-      appStore.errorNotice = `第 ${i + 1} 个目标缺少名称`;
-      return;
-    }
-    if (!isIpv4Literal(ip) && !isIpv6Literal(ip)) {
-      appStore.errorNotice = `第 ${i + 1} 个目标（${label}）必须填写 IPv4 或 IPv6 地址（直连探测不走系统 DNS）`;
+    if (!isValidDomainOrIp(host)) {
+      appStore.errorNotice = `第 ${i + 1} 个目标（${display}）必须填写有效域名、IPv4 或 IPv6 地址`;
       return;
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      appStore.errorNotice = `第 ${i + 1} 个目标（${label}）端口需为 1~65535 的整数`;
+      appStore.errorNotice = `第 ${i + 1} 个目标（${display}）端口需为 1~65535 的整数`;
       return;
     }
     if (row.mode === 'tls_sni') {
-      const sni = row.sni.trim();
-      if (!sni || /\s/.test(sni)) {
-        appStore.errorNotice = `第 ${i + 1} 个目标（${label}）使用 TLS+SNI 时必须填写有效 SNI 域名`;
-        return;
+      const explicitSni = row.sni.trim();
+      if (isIpLiteral(host)) {
+        if (!explicitSni || /\s/.test(explicitSni)) {
+          appStore.errorNotice = `第 ${i + 1} 个目标（${display}）使用纯 IP + TLS+SNI 时必须填写有效 SNI 域名`;
+          return;
+        }
+        targets.push({
+          label,
+          host,
+          port,
+          protocol: { tls_sni: { sni: explicitSni } },
+        });
+      } else {
+        targets.push({
+          label,
+          host,
+          port,
+          protocol: { tls_sni: { sni: null } },
+        });
       }
-      targets.push({
-        label,
-        host_ip: ip,
-        port,
-        protocol: { tls_sni: { sni } },
-      });
     } else {
       targets.push({
         label,
-        host_ip: ip,
+        host,
         port,
         protocol: 'tcp',
       });
@@ -1068,9 +1089,11 @@ export async function runLinkTest(): Promise<void> {
   const attempts = Math.min(20, Math.max(1, Number(appStore.linkForm.attempts_per_target) || 5));
   const timeoutMs = Math.min(15000, Math.max(500, Number(appStore.linkForm.timeout_ms) || 3000));
   const concurrency = Math.min(5, Math.max(1, Number(appStore.linkForm.max_concurrency) || 3));
+  const probeAllIps = Boolean(appStore.linkForm.probe_all_ips);
   appStore.linkForm.attempts_per_target = attempts;
   appStore.linkForm.timeout_ms = timeoutMs;
   appStore.linkForm.max_concurrency = concurrency;
+  appStore.linkForm.probe_all_ips = probeAllIps;
   savePrefs();
 
   try {
@@ -1079,6 +1102,7 @@ export async function runLinkTest(): Promise<void> {
       attempts_per_target: attempts,
       timeout_ms: timeoutMs,
       max_concurrency: concurrency,
+      probe_all_ips: probeAllIps,
     });
     resetForNewTask(taskId);
   } catch (err) {
