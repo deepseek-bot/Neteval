@@ -8,6 +8,8 @@ use protocol::{
 };
 use tauri::{Emitter, Manager};
 
+pub mod updater;
+
 pub struct GuiState {
     orchestrator: Orchestrator,
 }
@@ -106,13 +108,14 @@ fn get_current_state(state: tauri::State<'_, GuiState>) -> AssessmentState {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<bool, String> {
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<bool, String> {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("invalid url".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
+        let _ = &app;
         std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", &url])
             .spawn()
@@ -122,6 +125,7 @@ fn open_external_url(url: String) -> Result<bool, String> {
 
     #[cfg(target_os = "macos")]
     {
+        let _ = &app;
         std::process::Command::new("open")
             .arg(&url)
             .spawn()
@@ -131,6 +135,7 @@ fn open_external_url(url: String) -> Result<bool, String> {
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     {
+        let _ = &app;
         std::process::Command::new("xdg-open")
             .arg(&url)
             .spawn()
@@ -140,13 +145,41 @@ fn open_external_url(url: String) -> Result<bool, String> {
 
     #[cfg(target_os = "android")]
     {
-        Ok(false)
+        use tauri_plugin_android_updater::AndroidUpdaterExt;
+        app.android_updater().open_url(&url)
     }
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, updater::UpdateManager>,
+    url: String,
+    asset_name: Option<String>,
+) -> Result<updater::UpdateProgressEvent, String> {
+    updater::download_and_install(app, manager.inner(), url, asset_name).await
+}
+
+#[tauri::command]
+fn install_downloaded_update(
+    app: tauri::AppHandle,
+    file_path: String,
+) -> Result<updater::UpdateProgressEvent, String> {
+    let resolved = updater::resolve_cached_installer_path(&app, &file_path)?;
+    updater::install_file(&app, &resolved, None)
+}
+
+#[tauri::command]
+async fn cancel_update_download(
+    manager: tauri::State<'_, updater::UpdateManager>,
+) -> Result<bool, String> {
+    Ok(manager.cancel().await)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_android_updater::init())
         .setup(|app| {
             let base_dir = app.path().app_local_data_dir().unwrap_or_else(|err| {
                 logger::warn("gui", format!("failed to resolve app_local_data_dir, using '.': {err}"));
@@ -162,6 +195,7 @@ pub fn run() {
             let mut rx = orchestrator.subscribe();
 
             app.manage(GuiState::new(orchestrator));
+            app.manage(updater::UpdateManager::new());
 
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -188,7 +222,10 @@ pub fn run() {
             get_report,
             delete_report,
             get_current_state,
-            open_external_url
+            open_external_url,
+            download_and_install_update,
+            install_downloaded_update,
+            cancel_update_download
         ])
         .build(tauri::generate_context!())
         .expect("error while building NetEval GUI application");

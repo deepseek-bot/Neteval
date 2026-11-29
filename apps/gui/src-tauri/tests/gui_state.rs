@@ -275,3 +275,68 @@ async fn gui_state_runs_link_assessment_end_to_end_and_persists_report() {
     gui.remove_report(&report.report_id).expect("delete persisted report");
     assert!(gui.history().expect("list after delete").is_empty());
 }
+
+#[test]
+fn updater_url_filename_percent_and_magic_validation() {
+    use neteval_gui_lib::updater::{
+        compute_percent, sanitize_asset_filename, validate_installer_magic, validate_update_url,
+    };
+
+    assert!(validate_update_url(
+        "https://github.com/deepseek-bot/Neteval/releases/download/v1.4.1/neteval-gui-android-arm64.apk"
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-123/app.apk"
+    )
+    .is_ok());
+    assert!(validate_update_url(
+        "https://release-assets.githubusercontent.com/file.exe"
+    )
+    .is_ok());
+
+    assert!(validate_update_url("http://github.com/deepseek-bot/Neteval").is_err());
+    assert!(validate_update_url("https://evil.example.com/update.apk").is_err());
+    assert!(validate_update_url("https://github.com/bad url with spaces.apk").is_err());
+
+    assert_eq!(
+        sanitize_asset_filename(Some("../evil/neteval-arm64.apk"), "fallback.apk"),
+        "neteval-arm64.apk"
+    );
+    assert_eq!(
+        sanitize_asset_filename(Some(".hidden"), "fallback.apk"),
+        "fallback.apk"
+    );
+    assert_eq!(
+        sanitize_asset_filename(None, "neteval-update-setup.exe"),
+        "neteval-update-setup.exe"
+    );
+
+    assert_eq!(compute_percent(0, None), None);
+    assert_eq!(compute_percent(10, Some(0)), None);
+    assert_eq!(compute_percent(50, Some(200)), Some(25));
+    assert_eq!(compute_percent(250, Some(200)), Some(100));
+
+    let tmp = TempDir::new("updater_magic");
+    fs::create_dir_all(&tmp.0).unwrap();
+
+    let empty_apk = tmp.0.join("empty.apk");
+    fs::write(&empty_apk, b"").unwrap();
+    assert!(validate_installer_magic(&empty_apk).is_err());
+
+    let html_apk = tmp.0.join("fake.apk");
+    fs::write(&html_apk, b"<!DOCTYPE html><html></html>").unwrap();
+    assert!(validate_installer_magic(&html_apk).is_err());
+
+    let valid_apk = tmp.0.join("valid.apk");
+    fs::write(&valid_apk, b"PK\x03\x04dummyapkdata").unwrap();
+    assert!(validate_installer_magic(&valid_apk).is_ok());
+
+    let html_exe = tmp.0.join("fake.exe");
+    fs::write(&html_exe, b"<html>404</html>").unwrap();
+    assert!(validate_installer_magic(&html_exe).is_err());
+
+    let valid_exe = tmp.0.join("valid.exe");
+    fs::write(&valid_exe, b"MZ\x90\x00dummyexedata").unwrap();
+    assert!(validate_installer_magic(&valid_exe).is_ok());
+}

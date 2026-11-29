@@ -46,6 +46,15 @@ try {
         $gccHit = Get-ChildItem $mingwPkg.FullName -Recurse -Filter "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($gccHit) {
             $env:WINLIBS_BIN = $gccHit.DirectoryName
+            if (-not $env:CC) {
+                $env:CC = $gccHit.FullName
+            }
+            if (-not $env:AR) {
+                $arPath = Join-Path $gccHit.DirectoryName "ar.exe"
+                if (Test-Path $arPath) {
+                    $env:AR = $arPath
+                }
+            }
         }
     }
 

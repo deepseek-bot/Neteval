@@ -69,6 +69,51 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
+export type UpdateStage =
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'permission_required'
+  | 'completed'
+  | 'cancelled'
+  | 'error';
+
+export interface UpdateProgressEvent {
+  stage: UpdateStage;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  speedBps: number;
+  message: string;
+  filePath: string | null;
+}
+
+export function downloadAndInstallUpdate(
+  url: string,
+  assetName: string | null,
+): Promise<UpdateProgressEvent> {
+  return invoke<UpdateProgressEvent>('download_and_install_update', {
+    url,
+    assetName,
+  });
+}
+
+export function installDownloadedUpdate(filePath: string): Promise<UpdateProgressEvent> {
+  return invoke<UpdateProgressEvent>('install_downloaded_update', { filePath });
+}
+
+export function cancelUpdateDownload(): Promise<boolean> {
+  return invoke<boolean>('cancel_update_download');
+}
+
+export function subscribeUpdateProgress(
+  handler: (ev: UpdateProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<UpdateProgressEvent>('update://progress', (event) => {
+    handler(event.payload);
+  });
+}
+
 export function subscribeAssessmentState(
   handler: (state: AssessmentState) => void,
 ): Promise<UnlistenFn> {
