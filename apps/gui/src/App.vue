@@ -9,11 +9,14 @@ import PeerSidebar from './components/PeerSidebar.vue';
 import ResultModal from './components/ResultModal.vue';
 import {
   appStore,
+  cancelUpdate,
   dismissUpdateBanner,
   disposeStore,
+  formatUpdateProgressText,
   initStore,
   openUpdateDownload,
   openUpdateReleasePage,
+  retryInstallUpdate,
 } from './stores/appState';
 
 onMounted(() => {
@@ -95,16 +98,91 @@ onBeforeUnmount(() => {
       class="update-strip"
     >
       <div class="update-banner">
-        <span class="update-text">
-          发现新版本 v{{ appStore.updateInfo.latestVersion }}（当前 v{{ appStore.appVersion }}）
-        </span>
+        <div class="update-main">
+          <div class="update-header-row">
+            <span class="update-text">
+              发现新版本 v{{ appStore.updateInfo.latestVersion }}（当前 v{{ appStore.appVersion }}）
+            </span>
+            <span
+              v-if="appStore.updateProgress.stage !== 'idle'"
+              class="update-progress-msg"
+              :class="{ 'is-error': appStore.updateProgress.stage === 'error' }"
+            >
+              {{ formatUpdateProgressText() }}
+            </span>
+          </div>
+          <div
+            v-if="
+              appStore.updateProgress.stage === 'downloading' ||
+              appStore.updateProgress.stage === 'verifying' ||
+              appStore.updateProgress.stage === 'installing' ||
+              appStore.updateProgress.stage === 'permission_required'
+            "
+            class="update-progress-track"
+          >
+            <div
+              class="update-progress-fill"
+              :class="{
+                indeterminate:
+                  appStore.updateProgress.stage === 'downloading' &&
+                  appStore.updateProgress.percent === null,
+              }"
+              :style="{
+                width:
+                  appStore.updateProgress.percent !== null
+                    ? `${appStore.updateProgress.percent}%`
+                    : '35%',
+              }"
+            ></div>
+          </div>
+        </div>
         <div class="update-actions">
           <button
+            v-if="
+              appStore.updateProgress.stage === 'downloading' ||
+              appStore.updateProgress.stage === 'verifying'
+            "
+            type="button"
+            class="btn-sm"
+            :disabled="appStore.updateProgress.stage === 'verifying'"
+            @click="cancelUpdate"
+          >
+            取消
+          </button>
+          <button
+            v-else-if="
+              (appStore.updateProgress.stage === 'permission_required' ||
+                appStore.updateProgress.stage === 'completed') &&
+              appStore.updateProgress.filePath
+            "
+            type="button"
+            class="btn-sm btn-primary"
+            @click="retryInstallUpdate"
+          >
+            继续安装
+          </button>
+          <button
+            v-else-if="appStore.updateProgress.stage === 'installing'"
+            type="button"
+            class="btn-sm btn-primary"
+            disabled
+          >
+            正在安装...
+          </button>
+          <button
+            v-else
             type="button"
             class="btn-sm btn-primary"
             @click="openUpdateDownload"
           >
-            下载更新
+            {{
+              appStore.updateProgress.stage === 'error' ||
+              appStore.updateProgress.stage === 'cancelled'
+                ? '重试下载'
+                : appStore.updateInfo.assetName
+                  ? '下载并安装'
+                  : '下载更新'
+            }}
           </button>
           <button
             type="button"
@@ -117,6 +195,7 @@ onBeforeUnmount(() => {
             type="button"
             class="btn-sm"
             aria-label="关闭更新提示"
+            :disabled="appStore.updateProgress.active"
             @click="dismissUpdateBanner"
           >
             ×
@@ -298,6 +377,58 @@ onBeforeUnmount(() => {
 .update-text {
   font-weight: 600;
   color: var(--accent-hover);
+}
+
+.update-main {
+  flex: 1 1 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.update-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.update-progress-msg {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.update-progress-msg.is-error {
+  color: var(--danger);
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  background: rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 120ms linear;
+}
+
+.update-progress-fill.indeterminate {
+  animation: update-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
 }
 
 .update-actions {

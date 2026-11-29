@@ -2,10 +2,13 @@ import { reactive } from 'vue';
 import pkg from '../../package.json';
 import {
   cancelCurrent,
+  cancelUpdateDownload,
   deleteReport,
+  downloadAndInstallUpdate,
   getAppVersion,
   getCurrentState,
   getReport,
+  installDownloadedUpdate,
   listHistory,
   openExternalUrl,
   parseInvokeError,
@@ -13,6 +16,9 @@ import {
   startNatAssessment,
   startP2pAssessment,
   subscribeAssessmentState,
+  subscribeUpdateProgress,
+  type UpdateProgressEvent,
+  type UpdateStage,
 } from '../api/tauri';
 import {
   AUTO_CHECK_INTERVAL_MS,
@@ -444,11 +450,23 @@ export const appStore = reactive({
   updateStatus: 'idle' as 'idle' | 'checking' | 'available' | 'up_to_date' | 'error',
   updateInfo: null as UpdateInfo | null,
   updateError: '' as string,
+  updateProgress: {
+    active: false,
+    stage: 'idle' as UpdateStage | 'idle',
+    downloadedBytes: 0,
+    totalBytes: null as number | null,
+    percent: null as number | null,
+    speedBps: 0,
+    message: '',
+    filePath: null as string | null,
+    error: '',
+  },
 });
 
 let initialized = false;
 let countdownTimer: number | null = null;
 let unlistenFn: (() => void) | null = null;
+let unlistenUpdateFn: (() => void) | null = null;
 let lastRunningTaskId = '';
 let updateStartupTimer: number | null = null;
 let updatePollTimer: number | null = null;
@@ -687,6 +705,7 @@ export async function initStore(): Promise<void> {
   }, AUTO_CHECK_INTERVAL_MS);
 
   try {
+    unlistenUpdateFn = await subscribeUpdateProgress(handleUpdateProgress);
     unlistenFn = await subscribeAssessmentState(handleStateUpdate);
     const current = await getCurrentState();
     handleStateUpdate(current);
@@ -714,6 +733,47 @@ export function disposeStore(): void {
     unlistenFn();
     unlistenFn = null;
   }
+  if (unlistenUpdateFn) {
+    unlistenUpdateFn();
+    unlistenUpdateFn = null;
+  }
+}
+
+function handleUpdateProgress(ev: UpdateProgressEvent): void {
+  appStore.updateProgress.active =
+    ev.stage === 'downloading' || ev.stage === 'verifying' || ev.stage === 'installing';
+  appStore.updateProgress.stage = ev.stage;
+  appStore.updateProgress.downloadedBytes = ev.downloadedBytes;
+  appStore.updateProgress.totalBytes = ev.totalBytes;
+  appStore.updateProgress.percent = ev.percent;
+  appStore.updateProgress.speedBps = ev.speedBps;
+  appStore.updateProgress.message = ev.message;
+  if (ev.filePath !== null) {
+    appStore.updateProgress.filePath = ev.filePath;
+  }
+  appStore.updateProgress.error = ev.stage === 'error' ? ev.message : '';
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatUpdateProgressText(): string {
+  const p = appStore.updateProgress;
+  if (p.stage === 'downloading') {
+    const head = p.percent !== null ? `下载中 ${p.percent}%` : '正在下载';
+    const size =
+      p.totalBytes !== null
+        ? `${formatBytes(p.downloadedBytes)} / ${formatBytes(p.totalBytes)}`
+        : formatBytes(p.downloadedBytes);
+    const speed = p.speedBps > 0 ? `${formatBytes(p.speedBps)}/s` : '';
+    return [head, size, speed].filter(Boolean).join(' · ');
+  }
+  return p.message || p.error || '';
 }
 
 export async function checkForUpdates(silent = false): Promise<void> {
@@ -748,7 +808,67 @@ export function dismissUpdateBanner(): void {
 
 export async function openUpdateDownload(): Promise<void> {
   if (!appStore.updateInfo) return;
-  await openExternalUrl(appStore.updateInfo.downloadUrl);
+  if (!appStore.updateInfo.assetName) {
+    await openExternalUrl(appStore.updateInfo.downloadUrl);
+    return;
+  }
+  const { stage } = appStore.updateProgress;
+  if (stage === 'downloading' || stage === 'verifying' || stage === 'installing') {
+    return;
+  }
+
+  appStore.errorNotice = '';
+  appStore.updateProgress = {
+    active: true,
+    stage: 'downloading',
+    downloadedBytes: 0,
+    totalBytes: null,
+    percent: 0,
+    speedBps: 0,
+    message: '正在连接下载服务器...',
+    filePath: null,
+    error: '',
+  };
+
+  try {
+    const res = await downloadAndInstallUpdate(
+      appStore.updateInfo.downloadUrl,
+      appStore.updateInfo.assetName,
+    );
+    handleUpdateProgress(res);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '下载更新失败';
+    appStore.updateProgress.active = false;
+    appStore.updateProgress.stage = 'error';
+    appStore.updateProgress.error = msg;
+    appStore.updateProgress.message = msg;
+    appStore.errorNotice = msg;
+  }
+}
+
+export async function retryInstallUpdate(): Promise<void> {
+  const filePath = appStore.updateProgress.filePath;
+  if (!filePath) return;
+  appStore.errorNotice = '';
+  try {
+    const res = await installDownloadedUpdate(filePath);
+    handleUpdateProgress(res);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : '启动安装失败';
+    appStore.updateProgress.active = false;
+    appStore.updateProgress.stage = 'error';
+    appStore.updateProgress.error = msg;
+    appStore.updateProgress.message = msg;
+    appStore.errorNotice = msg;
+  }
+}
+
+export async function cancelUpdate(): Promise<void> {
+  try {
+    await cancelUpdateDownload();
+  } catch {
+    // Best-effort cancellation; progress event handles final state
+  }
 }
 
 export async function openUpdateReleasePage(): Promise<void> {

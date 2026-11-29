@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.2] - 2026-11-29
+
+### Added
+- **In-App Update Downloader, Installer & Progress UI (`crates/tauri-plugin-android-updater`, `apps/gui/src-tauri/src/updater.rs`, `apps/gui`)**: Replaced external-browser update links with streaming Rust downloads via `reqwest 0.12` (`rustls-tls-webpki-roots` + `system-proxy`), real-time `update://progress` percentage/size/speed progress bars in both the update banner and Advanced Settings, cancel/retry actions, and `.apk` (`PK`) / `.exe` (`MZ`) header verification before launching installers.
+- **Android APK Auto-Install & External URL Bridge (`crates/tauri-plugin-android-updater`)**: Added local Tauri v2 Android plugin declaring `REQUEST_INSTALL_PACKAGES` and `${applicationId}.update.fileprovider` (`FileProvider`), handling unknown-sources permission prompts (`permission_required` -> one-click resume install) and launching the system package installer.
+
+### Fixed
+- **Windows In-App NSIS Update Launch & Android Browser Fallback (`apps/gui/src-tauri/src/updater.rs`, `lib.rs`)**: Launched the verified Windows setup installer detached via `cmd /C start` and exited `neteval-gui` cleanly after 500ms so NSIS can overwrite binaries without file-lock conflicts; wired `open_external_url` on Android to launch external HTTPS URLs natively via Android `Intent.ACTION_VIEW`.
+
 ## [1.4.1] - 2026-11-29
 
 ### Added

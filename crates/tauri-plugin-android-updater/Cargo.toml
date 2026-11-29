@@ -1,0 +1,12 @@
+[package]
+name = "tauri-plugin-android-updater"
+version.workspace = true
+edition.workspace = true
+links = "tauri-plugin-android-updater"
+
+[dependencies]
+tauri = { version = "2" }
+serde.workspace = true
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

@@ -4,9 +4,12 @@ import {
   appStore,
   applyPreset,
   applyServerPaste,
+  cancelUpdate,
   checkForUpdates,
   deletePreset,
+  formatUpdateProgressText,
   openUpdateDownload,
+  retryInstallUpdate,
   saveCurrentAsPreset,
   savePrefs,
 } from '../stores/appState';
@@ -300,19 +303,90 @@ const lastCheckText = computed(() => {
           <button
             type="button"
             class="btn-sm"
-            :disabled="appStore.updateStatus === 'checking'"
+            :disabled="appStore.updateStatus === 'checking' || appStore.updateProgress.active"
             @click="checkForUpdates(false)"
           >
             {{ appStore.updateStatus === 'checking' ? '检查中...' : '检查更新' }}
           </button>
           <button
-            v-if="appStore.updateInfo?.hasUpdate"
+            v-if="
+              appStore.updateProgress.stage === 'downloading' ||
+              appStore.updateProgress.stage === 'verifying'
+            "
+            type="button"
+            class="btn-sm"
+            :disabled="appStore.updateProgress.stage === 'verifying'"
+            @click="cancelUpdate"
+          >
+            取消下载
+          </button>
+          <button
+            v-else-if="
+              (appStore.updateProgress.stage === 'permission_required' ||
+                appStore.updateProgress.stage === 'completed') &&
+              appStore.updateProgress.filePath
+            "
+            type="button"
+            class="btn-sm btn-primary"
+            @click="retryInstallUpdate"
+          >
+            继续安装
+          </button>
+          <button
+            v-else-if="appStore.updateProgress.stage === 'installing'"
+            type="button"
+            class="btn-sm btn-primary"
+            disabled
+          >
+            正在安装...
+          </button>
+          <button
+            v-else-if="appStore.updateInfo?.hasUpdate"
             type="button"
             class="btn-sm btn-primary"
             @click="openUpdateDownload"
           >
-            下载 v{{ appStore.updateInfo.latestVersion }}
+            {{
+              appStore.updateProgress.stage === 'error' ||
+              appStore.updateProgress.stage === 'cancelled'
+                ? `重试下载 v${appStore.updateInfo.latestVersion}`
+                : appStore.updateInfo.assetName
+                  ? `下载并安装 v${appStore.updateInfo.latestVersion}`
+                  : `下载 v${appStore.updateInfo.latestVersion}`
+            }}
           </button>
+        </div>
+        <div v-if="appStore.updateProgress.stage !== 'idle'" class="update-progress-box">
+          <div
+            v-if="
+              appStore.updateProgress.stage === 'downloading' ||
+              appStore.updateProgress.stage === 'verifying' ||
+              appStore.updateProgress.stage === 'installing' ||
+              appStore.updateProgress.stage === 'permission_required'
+            "
+            class="update-progress-track"
+          >
+            <div
+              class="update-progress-fill"
+              :class="{
+                indeterminate:
+                  appStore.updateProgress.stage === 'downloading' &&
+                  appStore.updateProgress.percent === null,
+              }"
+              :style="{
+                width:
+                  appStore.updateProgress.percent !== null
+                    ? `${appStore.updateProgress.percent}%`
+                    : '35%',
+              }"
+            ></div>
+          </div>
+          <div
+            class="update-meta"
+            :class="{ 'field-err': appStore.updateProgress.stage === 'error' }"
+          >
+            {{ formatUpdateProgressText() }}
+          </div>
         </div>
       </section>
     </div>
@@ -471,6 +545,40 @@ const lastCheckText = computed(() => {
 .update-meta {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.update-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 120ms linear;
+}
+
+.update-progress-fill.indeterminate {
+  animation: settings-update-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes settings-update-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
 }
 
 .checkbox-row {
