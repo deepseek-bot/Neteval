@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.0] - 2026-11-30
+
+### Added
+- **Native Server `wss://` TLS Signaling (`crates/server/src/signaling.rs`, `main.rs`)**: Added `wss:<port>` (`start` subcommand) and `--wss` / `--wss-v6` (legacy flags) alongside `--tls-cert <PEM_PATH>` and `--tls-key <PEM_PATH>` backed by `rustls` (`ring`) + `tokio-rustls`; supports `ws`-only, `wss`-only, or dual `ws` + `wss` listeners sharing the same room table (IPv4 + IPv6).
+- **Client `wss://` TLS Signaling (`crates/client-core/src/signaling_client.rs`, `crates/cli`)**: Enabled `wss://` WebSocket connections using `rustls` (`ring` + `webpki-roots`), handling domain SNI, IPv4, and bracketed IPv6 (`wss://[::1]:port`), certificate verification, and updated CLI `--ws` help examples.
+- **GUI `wss://` Protocol Selection & Port Linkage (`apps/gui`)**: Unlocked `wss://` in the signaling protocol dropdowns (`P2pView.vue`, `AdvancedSettingsPanel.vue`), auto-swapped default ports (`34780 <-> 443`) while preserving custom ports, and enabled `wss://` URL paste parsing, validation, and preset persistence.
+
+### Changed
+- **Linux `musl` CI Build (`release.yml`)**: Exported `CC_x86_64_unknown_linux_musl=musl-gcc` so `neteval-server` and `neteval-cli` compile cleanly with `ring` on `x86_64-unknown-linux-musl`.
+
 ## [1.4.3] - 2026-11-29
 
 ### Fixed

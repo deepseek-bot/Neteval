@@ -26,6 +26,8 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Build server and cli (musl)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target x86_64-unknown-linux-musl -p server -p cli
 
       - name: Stage artifacts and checksums

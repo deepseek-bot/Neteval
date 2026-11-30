@@ -12,8 +12,9 @@ import {
   retryInstallUpdate,
   saveCurrentAsPreset,
   savePrefs,
+  setServerProtocol,
 } from '../stores/appState';
-import { SIGNALING_PROTOCOLS, type PunchStrategy } from '../types/protocol';
+import { SIGNALING_PROTOCOLS, type PunchStrategy, type SignalingProtocol } from '../types/protocol';
 import { formatPunchStrategy, validateServerConfig } from '../utils/format';
 
 defineProps<{
@@ -124,10 +125,10 @@ const lastCheckText = computed(() => {
           <span>信令地址与端口</span>
           <div class="endpoint-row">
             <select
-              v-model="appStore.serverForm.protocol"
+              :value="appStore.serverForm.protocol"
               class="mono proto-select"
               aria-label="信令协议"
-              @change="savePrefs"
+              @change="setServerProtocol(($event.target as HTMLSelectElement).value as SignalingProtocol)"
             >
               <option v-for="proto in SIGNALING_PROTOCOLS" :key="proto" :value="proto">
                 {{ proto }}://

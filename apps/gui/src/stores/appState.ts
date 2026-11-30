@@ -32,6 +32,7 @@ import {
   DEFAULT_PROBE_PORT_P2,
   DEFAULT_SIGNALING_PORT,
   DEFAULT_STUN_SERVERS,
+  DEFAULT_WSS_SIGNALING_PORT,
   type AssessmentReport,
   type AssessmentState,
   type LatencyPoint,
@@ -43,6 +44,7 @@ import {
   type P2pTaskInput,
   type ProbeError,
   type PunchStrategy,
+  type SignalingProtocol,
   type ReportSummary,
   type ServerConfig,
 } from '../types/protocol';
@@ -173,11 +175,21 @@ function validPortOr(val: unknown, fallback: number): number {
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
 }
 
-function extractHostPort(raw: unknown): { host: string; port?: number } | null {
+function extractHostPort(
+  raw: unknown,
+): { protocol?: SignalingProtocol; host: string; port?: number } | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const res = parseServerPaste(raw);
   if (!res.ok || !res.host) return null;
-  return { host: res.host, port: res.ws_port };
+  return { protocol: res.protocol, host: res.host, port: res.ws_port };
+}
+
+function normalizeSignalingProtocol(val: unknown): SignalingProtocol {
+  return val === 'wss' ? 'wss' : 'ws';
+}
+
+function defaultSignalingPort(protocol: SignalingProtocol): number {
+  return protocol === 'wss' ? DEFAULT_WSS_SIGNALING_PORT : DEFAULT_SIGNALING_PORT;
 }
 
 function normalizeStrategy(val: unknown): PunchStrategy {
@@ -204,10 +216,11 @@ function migrateLegacyServer(
     (typeof legacyP2p.token === 'string' && legacyP2p.token) ||
     (typeof legacyNat.token === 'string' ? legacyNat.token : '');
 
+  const protocol = wsInfo?.protocol ?? 'ws';
   return {
-    protocol: 'ws',
+    protocol,
     host: wsInfo?.host || p1Info?.host || p2Info?.host || fallback.host,
-    ws_port: wsInfo?.port ?? fallback.ws_port,
+    ws_port: wsInfo?.port ?? (protocol === 'wss' ? DEFAULT_WSS_SIGNALING_PORT : fallback.ws_port),
     probe_p1_port: p1Info?.port ?? fallback.probe_p1_port,
     probe_p2_port: p2Info?.port ?? fallback.probe_p2_port,
     token,
@@ -224,12 +237,13 @@ function migratePreset(raw: unknown): NodePreset | null {
   if (typeof obj.id !== 'string' || typeof obj.name !== 'string') return null;
 
   if (typeof obj.host === 'string') {
+    const protocol = normalizeSignalingProtocol(obj.protocol);
     return {
       id: obj.id,
       name: obj.name,
-      protocol: 'ws',
+      protocol,
       host: obj.host,
-      ws_port: validPortOr(obj.ws_port, DEFAULT_SIGNALING_PORT),
+      ws_port: validPortOr(obj.ws_port, defaultSignalingPort(protocol)),
       probe_p1_port: validPortOr(obj.probe_p1_port, DEFAULT_PROBE_PORT_P1),
       probe_p2_port: validPortOr(obj.probe_p2_port, DEFAULT_PROBE_PORT_P2),
       token: typeof obj.token === 'string' ? obj.token : '',
@@ -244,13 +258,14 @@ function migratePreset(raw: unknown): NodePreset | null {
     extractHostPort(obj.primary_v6) ??
     extractHostPort(obj.echo_udp_v6);
   const p2Info = extractHostPort(obj.primary_v4_p2);
+  const protocol = wsInfo?.protocol ?? 'ws';
 
   return {
     id: obj.id,
     name: obj.name,
-    protocol: 'ws',
+    protocol,
     host: wsInfo?.host || p1Info?.host || p2Info?.host || '',
-    ws_port: wsInfo?.port ?? DEFAULT_SIGNALING_PORT,
+    ws_port: wsInfo?.port ?? defaultSignalingPort(protocol),
     probe_p1_port: p1Info?.port ?? DEFAULT_PROBE_PORT_P1,
     probe_p2_port: p2Info?.port ?? DEFAULT_PROBE_PORT_P2,
     token: typeof obj.token === 'string' ? obj.token : '',
@@ -286,18 +301,21 @@ function loadPrefs(): StoredPrefs {
         : null;
 
     const server: ServerConfig = rawServer
-      ? {
-          protocol: 'ws',
-          host: typeof rawServer.host === 'string' ? rawServer.host : base.server.host,
-          ws_port: validPortOr(rawServer.ws_port, base.server.ws_port),
-          probe_p1_port: validPortOr(rawServer.probe_p1_port, base.server.probe_p1_port),
-          probe_p2_port: validPortOr(rawServer.probe_p2_port, base.server.probe_p2_port),
-          token: typeof rawServer.token === 'string' ? rawServer.token : base.server.token,
-          helper_v4_p1:
-            typeof rawServer.helper_v4_p1 === 'string'
-              ? rawServer.helper_v4_p1
-              : base.server.helper_v4_p1,
-        }
+      ? (() => {
+          const protocol = normalizeSignalingProtocol(rawServer.protocol);
+          return {
+            protocol,
+            host: typeof rawServer.host === 'string' ? rawServer.host : base.server.host,
+            ws_port: validPortOr(rawServer.ws_port, defaultSignalingPort(protocol)),
+            probe_p1_port: validPortOr(rawServer.probe_p1_port, base.server.probe_p1_port),
+            probe_p2_port: validPortOr(rawServer.probe_p2_port, base.server.probe_p2_port),
+            token: typeof rawServer.token === 'string' ? rawServer.token : base.server.token,
+            helper_v4_p1:
+              typeof rawServer.helper_v4_p1 === 'string'
+                ? rawServer.helper_v4_p1
+                : base.server.helper_v4_p1,
+          };
+        })()
       : migrateLegacyServer(rawP2p, rawNat, base.server);
 
     const presets = Array.isArray(parsed.presets)
@@ -919,6 +937,20 @@ export async function removeHistoryItem(id: string): Promise<void> {
   }
 }
 
+export function setServerProtocol(next: SignalingProtocol): void {
+  const prev = appStore.serverForm.protocol;
+  appStore.serverForm.protocol = next;
+  const currentPort = Number(appStore.serverForm.ws_port);
+  if (prev !== next) {
+    if (next === 'wss' && currentPort === DEFAULT_SIGNALING_PORT) {
+      appStore.serverForm.ws_port = DEFAULT_WSS_SIGNALING_PORT;
+    } else if (next === 'ws' && currentPort === DEFAULT_WSS_SIGNALING_PORT) {
+      appStore.serverForm.ws_port = DEFAULT_SIGNALING_PORT;
+    }
+  }
+  savePrefs();
+}
+
 export function applyServerPaste(raw: string): boolean {
   const res = parseServerPaste(raw);
   if (!res.ok) {
@@ -971,7 +1003,9 @@ export function saveCurrentAsPreset(name: string): string | null {
     name: cleanName,
     protocol: appStore.serverForm.protocol,
     host: normalizeHost(appStore.serverForm.host),
-    ws_port: Number(appStore.serverForm.ws_port) || DEFAULT_SIGNALING_PORT,
+    ws_port:
+      Number(appStore.serverForm.ws_port) ||
+      defaultSignalingPort(appStore.serverForm.protocol),
     probe_p1_port: Number(appStore.serverForm.probe_p1_port) || DEFAULT_PROBE_PORT_P1,
     probe_p2_port: Number(appStore.serverForm.probe_p2_port) || DEFAULT_PROBE_PORT_P2,
     token: appStore.serverForm.token.trim(),
