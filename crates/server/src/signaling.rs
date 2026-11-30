@@ -5,17 +5,24 @@ use protocol::{
     StartPunchMsg, WaitingForPeerMsg, DEFAULT_PUNCH_START_DELAY_MS, DEFAULT_PUNCH_TIMEOUT_MS,
     MAX_ROOMS, PUNCH_ROOM_GRACE_MS, ROOM_WAIT_TTL_SECS,
 };
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
@@ -31,11 +38,68 @@ const JOIN_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAIT_MS: u64 = 50;
 
+enum ServerStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ServerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ServerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+type ServerWsStream = WebSocketStream<ServerStream>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalingTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalingServerConfig {
-    pub bind_ws: SocketAddr,
+    pub bind_ws: Option<SocketAddr>,
     pub bind_ws_v6: Option<SocketAddr>,
     pub bind_ws_v6_best_effort: bool,
+    pub bind_wss: Option<SocketAddr>,
+    pub bind_wss_v6: Option<SocketAddr>,
+    pub bind_wss_v6_best_effort: bool,
+    pub tls: Option<SignalingTlsConfig>,
     pub access_token: Option<String>,
     pub wait_ttl: Duration,
     pub start_delay_ms: u32,
@@ -45,9 +109,13 @@ pub struct SignalingServerConfig {
 impl Default for SignalingServerConfig {
     fn default() -> Self {
         Self {
-            bind_ws: SocketAddr::from(([0, 0, 0, 0], DEFAULT_SIGNALING_WS_PORT)),
+            bind_ws: Some(SocketAddr::from(([0, 0, 0, 0], DEFAULT_SIGNALING_WS_PORT))),
             bind_ws_v6: None,
             bind_ws_v6_best_effort: false,
+            bind_wss: None,
+            bind_wss_v6: None,
+            bind_wss_v6_best_effort: false,
+            tls: None,
             access_token: None,
             wait_ttl: Duration::from_secs(ROOM_WAIT_TTL_SECS),
             start_delay_ms: DEFAULT_PUNCH_START_DELAY_MS,
@@ -58,8 +126,10 @@ impl Default for SignalingServerConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalingServerBound {
-    pub ws_addr: SocketAddr,
+    pub ws_addr: Option<SocketAddr>,
     pub ws_v6_addr: Option<SocketAddr>,
+    pub wss_addr: Option<SocketAddr>,
+    pub wss_v6_addr: Option<SocketAddr>,
 }
 
 struct ServerState {
@@ -180,33 +250,135 @@ fn bind_tcp_listener(
     Ok((listener, local))
 }
 
+fn load_tls_acceptor(tls: &SignalingTlsConfig) -> std::io::Result<TlsAcceptor> {
+    let cert_iter = CertificateDer::pem_file_iter(&tls.cert_path).map_err(|err| {
+        let msg = format!(
+            "failed to read TLS certificate PEM {}: {err}",
+            tls.cert_path.display()
+        );
+        log_sink::error(LOG_MODULE, &msg);
+        std::io::Error::new(ErrorKind::InvalidInput, msg)
+    })?;
+    let mut certs = Vec::new();
+    for item in cert_iter {
+        let cert = item.map_err(|err| {
+            let msg = format!(
+                "failed to parse TLS certificate PEM {}: {err}",
+                tls.cert_path.display()
+            );
+            log_sink::error(LOG_MODULE, &msg);
+            std::io::Error::new(ErrorKind::InvalidInput, msg)
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        let msg = format!(
+            "no PEM certificate entries found in {}",
+            tls.cert_path.display()
+        );
+        log_sink::error(LOG_MODULE, &msg);
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, msg));
+    }
+
+    let key = PrivateKeyDer::from_pem_file(&tls.key_path).map_err(|err| {
+        let msg = format!(
+            "failed to read/parse TLS private key PEM {}: {err}",
+            tls.key_path.display()
+        );
+        log_sink::error(LOG_MODULE, &msg);
+        std::io::Error::new(ErrorKind::InvalidInput, msg)
+    })?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| {
+            let msg = format!("invalid TLS certificate/key pair: {err}");
+            log_sink::error(LOG_MODULE, &msg);
+            std::io::Error::new(ErrorKind::InvalidInput, msg)
+        })?;
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+async fn bind_optional_v6_listener(
+    label: &str,
+    addr_opt: Option<SocketAddr>,
+    best_effort: bool,
+) -> std::io::Result<(Option<TcpListener>, Option<SocketAddr>)> {
+    match addr_opt {
+        Some(v6_addr) => match bind_tcp_listener(label, v6_addr) {
+            Ok((listener, local)) => Ok((Some(listener), Some(local))),
+            Err(err) if best_effort => {
+                log_sink::warn(
+                    LOG_MODULE,
+                    format!(
+                        "optional IPv6 {label} socket {v6_addr} unavailable ({err}); continuing without it"
+                    ),
+                );
+                Ok((None, None))
+            }
+            Err(err) => Err(err),
+        },
+        None => Ok((None, None)),
+    }
+}
+
 pub async fn start_signaling_server(
     config: SignalingServerConfig,
     cancel: CancellationToken,
 ) -> std::io::Result<(SignalingServerBound, JoinHandle<()>)> {
-    let (listener_v4, ws_addr) = bind_tcp_listener("ws", config.bind_ws)?;
+    let has_ws = config.bind_ws.is_some() || config.bind_ws_v6.is_some();
+    let has_wss = config.bind_wss.is_some() || config.bind_wss_v6.is_some();
+    if !has_ws && !has_wss {
+        let msg = "signaling server requires at least one ws or wss listener";
+        log_sink::error(LOG_MODULE, msg);
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, msg));
+    }
 
-    let (listener_v6, ws_v6_addr) = match config.bind_ws_v6 {
-        Some(v6_addr) => match bind_tcp_listener("ws-v6", v6_addr) {
-            Ok((listener, local)) => (Some(listener), Some(local)),
-            Err(err) if config.bind_ws_v6_best_effort => {
-                log_sink::warn(
-                    LOG_MODULE,
-                    format!(
-                        "optional IPv6 ws socket {v6_addr} unavailable ({err}); continuing IPv4-only"
-                    ),
-                );
-                (None, None)
-            }
-            Err(err) => return Err(err),
-        },
+    let tls_acceptor = if has_wss {
+        let tls = config.tls.as_ref().ok_or_else(|| {
+            let msg = "wss signaling listener requires TLS cert and key paths";
+            log_sink::error(LOG_MODULE, msg);
+            std::io::Error::new(ErrorKind::InvalidInput, msg)
+        })?;
+        Some(load_tls_acceptor(tls)?)
+    } else {
+        None
+    };
+
+    let (listener_ws_v4, ws_addr) = match config.bind_ws {
+        Some(addr) => {
+            let (listener, local) = bind_tcp_listener("ws", addr)?;
+            (Some(listener), Some(local))
+        }
         None => (None, None),
     };
+    let (listener_ws_v6, ws_v6_addr) =
+        bind_optional_v6_listener("ws-v6", config.bind_ws_v6, config.bind_ws_v6_best_effort)
+            .await?;
+
+    let (listener_wss_v4, wss_addr) = match config.bind_wss {
+        Some(addr) => {
+            let (listener, local) = bind_tcp_listener("wss", addr)?;
+            (Some(listener), Some(local))
+        }
+        None => (None, None),
+    };
+    let (listener_wss_v6, wss_v6_addr) = bind_optional_v6_listener(
+        "wss-v6",
+        config.bind_wss_v6,
+        config.bind_wss_v6_best_effort,
+    )
+    .await?;
 
     log_sink::info(
         LOG_MODULE,
         format!(
-            "signaling server started ws={ws_addr} ws_v6={ws_v6_addr:?} token_configured={} wait_ttl_ms={} start_delay_ms={} punch_duration_ms={}",
+            "signaling server started ws={ws_addr:?} ws_v6={ws_v6_addr:?} wss={wss_addr:?} wss_v6={wss_v6_addr:?} token_configured={} wait_ttl_ms={} start_delay_ms={} punch_duration_ms={}",
             config.access_token.is_some(),
             config.wait_ttl.as_millis(),
             config.start_delay_ms,
@@ -223,8 +395,18 @@ pub async fn start_signaling_server(
     let bound = SignalingServerBound {
         ws_addr,
         ws_v6_addr,
+        wss_addr,
+        wss_v6_addr,
     };
-    let handle = tokio::spawn(run_accept_loop(listener_v4, listener_v6, state, cancel));
+    let handle = tokio::spawn(run_accept_loop(
+        listener_ws_v4,
+        listener_ws_v6,
+        listener_wss_v4,
+        listener_wss_v6,
+        tls_acceptor,
+        state,
+        cancel,
+    ));
     Ok((bound, handle))
 }
 
@@ -242,8 +424,16 @@ pub async fn run_signaling_server(
     })
 }
 
+async fn accept_optional(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn handle_accept_result(
     accept_res: std::io::Result<(TcpStream, SocketAddr)>,
+    tls_acceptor: Option<TlsAcceptor>,
     join_set: &mut JoinSet<()>,
     state: &Arc<ServerState>,
     cancel: &CancellationToken,
@@ -253,7 +443,7 @@ async fn handle_accept_result(
             let st = Arc::clone(state);
             let tok = cancel.clone();
             join_set.spawn(async move {
-                handle_connection(stream, peer_addr, st, tok).await;
+                handle_connection(stream, peer_addr, tls_acceptor, st, tok).await;
             });
             true
         }
@@ -269,8 +459,11 @@ async fn handle_accept_result(
 }
 
 async fn run_accept_loop(
-    listener_v4: TcpListener,
-    listener_v6: Option<TcpListener>,
+    listener_ws_v4: Option<TcpListener>,
+    listener_ws_v6: Option<TcpListener>,
+    listener_wss_v4: Option<TcpListener>,
+    listener_wss_v6: Option<TcpListener>,
+    tls_acceptor: Option<TlsAcceptor>,
     state: Arc<ServerState>,
     cancel: CancellationToken,
 ) {
@@ -289,18 +482,23 @@ async fn run_accept_loop(
                     }
                 }
             }
-            accept_res = listener_v4.accept() => {
-                if !handle_accept_result(accept_res, &mut join_set, &state, &cancel).await {
+            accept_res = accept_optional(listener_ws_v4.as_ref()) => {
+                if !handle_accept_result(accept_res, None, &mut join_set, &state, &cancel).await {
                     break;
                 }
             }
-            accept_res = async {
-                match listener_v6.as_ref() {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
+            accept_res = accept_optional(listener_ws_v6.as_ref()) => {
+                if !handle_accept_result(accept_res, None, &mut join_set, &state, &cancel).await {
+                    break;
                 }
-            } => {
-                if !handle_accept_result(accept_res, &mut join_set, &state, &cancel).await {
+            }
+            accept_res = accept_optional(listener_wss_v4.as_ref()) => {
+                if !handle_accept_result(accept_res, tls_acceptor.clone(), &mut join_set, &state, &cancel).await {
+                    break;
+                }
+            }
+            accept_res = accept_optional(listener_wss_v6.as_ref()) => {
+                if !handle_accept_result(accept_res, tls_acceptor.clone(), &mut join_set, &state, &cancel).await {
                     break;
                 }
             }
@@ -342,9 +540,29 @@ async fn run_accept_loop(
     log_sink::info(LOG_MODULE, "signaling server stopped");
 }
 
+async fn accept_ws_or_wss(
+    stream: TcpStream,
+    tls_acceptor: Option<TlsAcceptor>,
+) -> Result<ServerWsStream, String> {
+    let wrapped = match tls_acceptor {
+        Some(acceptor) => {
+            let tls_stream = acceptor
+                .accept(stream)
+                .await
+                .map_err(|err| format!("TLS handshake failed: {err}"))?;
+            ServerStream::Tls(Box::new(tls_stream))
+        }
+        None => ServerStream::Plain(stream),
+    };
+    accept_async_with_config(wrapped, Some(server_ws_config()))
+        .await
+        .map_err(|err| format!("WebSocket upgrade failed: {err}"))
+}
+
 async fn handle_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
+    tls_acceptor: Option<TlsAcceptor>,
     state: Arc<ServerState>,
     cancel: CancellationToken,
 ) {
@@ -355,21 +573,22 @@ async fn handle_connection(
         );
     }
 
+    let proto = if tls_acceptor.is_some() { "wss" } else { "ws" };
     let mut ws = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
         res = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            accept_async_with_config(stream, Some(server_ws_config())),
+            accept_ws_or_wss(stream, tls_acceptor),
         ) => {
             match res {
                 Ok(Ok(ws)) => ws,
                 Ok(Err(err)) => {
-                    log_sink::warn(LOG_MODULE, format!("rejected ws handshake from {peer_addr}: {err}"));
+                    log_sink::warn(LOG_MODULE, format!("rejected {proto} handshake from {peer_addr}: {err}"));
                     return;
                 }
                 Err(_) => {
-                    log_sink::warn(LOG_MODULE, format!("ws handshake timeout from {peer_addr}"));
+                    log_sink::warn(LOG_MODULE, format!("{proto} handshake timeout from {peer_addr}"));
                     return;
                 }
             }
@@ -450,7 +669,7 @@ async fn handle_connection(
 
 async fn await_first_text_message(
     peer_addr: SocketAddr,
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut ServerWsStream,
     cancel: &CancellationToken,
 ) -> Option<String> {
     let deadline = Instant::now() + JOIN_MESSAGE_TIMEOUT;
@@ -518,7 +737,7 @@ async fn process_join_room(
     peer_addr: SocketAddr,
     join: protocol::JoinRoomMsg,
     state: &Arc<ServerState>,
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut ServerWsStream,
 ) -> JoinOutcome {
     if let Some(expected_token) = state.config.access_token.as_deref() {
         if join.token.as_deref() != Some(expected_token) {
@@ -750,7 +969,7 @@ async fn run_peer_session_loop(
     phase: &mut PeerPhase,
     deadline: &mut Option<Instant>,
     sig_rx: &mut mpsc::UnboundedReceiver<OutboundSignal>,
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut ServerWsStream,
     state: &Arc<ServerState>,
     cancel: &CancellationToken,
 ) {
@@ -1082,14 +1301,17 @@ fn is_benign_close_error(err: &WsError) -> bool {
         WsError::ConnectionClosed | WsError::AlreadyClosed => true,
         WsError::Io(io_err) => matches!(
             io_err.kind(),
-            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::UnexpectedEof
         ),
         _ => false,
     }
 }
 
 async fn send_server_msg(
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut ServerWsStream,
     msg: &ServerSignalMsg,
 ) -> Result<(), String> {
     let json = serde_json::to_string(msg).map_err(|err| {
@@ -1102,7 +1324,7 @@ async fn send_server_msg(
         .map_err(|err| err.to_string())
 }
 
-async fn send_ws_close(ws: &mut WebSocketStream<TcpStream>, code: CloseCode, peer_addr: SocketAddr) {
+async fn send_ws_close(ws: &mut ServerWsStream, code: CloseCode, peer_addr: SocketAddr) {
     let frame = CloseFrame {
         code,
         reason: Utf8Bytes::default(),
@@ -1126,7 +1348,7 @@ async fn send_ws_close(ws: &mut WebSocketStream<TcpStream>, code: CloseCode, pee
 }
 
 async fn send_signal_error_and_close(
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut ServerWsStream,
     error: ProbeError,
     peer_addr: SocketAddr,
 ) {
@@ -1145,15 +1367,79 @@ mod tests {
     use super::*;
     use protocol::{Candidate, CandidateKind, JoinRoomMsg};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::{connect_async, MaybeTlsStream};
+    use tokio_tungstenite::client_async;
+
+    enum TestClientStream {
+        Plain(TcpStream),
+        Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    }
+
+    impl AsyncRead for TestClientStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+                Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for TestClientStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+                Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(s) => Pin::new(s).poll_flush(cx),
+                Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+                Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            }
+        }
+    }
 
     struct TestWsClient {
-        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        ws: WebSocketStream<TestClientStream>,
     }
 
     impl TestWsClient {
         async fn connect(addr: SocketAddr) -> Self {
-            let (ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (ws, _) = client_async(format!("ws://{addr}"), TestClientStream::Plain(stream))
+                .await
+                .unwrap();
+            Self { ws }
+        }
+
+        async fn connect_wss(addr: SocketAddr, tls_cfg: Arc<rustls::ClientConfig>) -> Self {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let server_name = rustls_pki_types::ServerName::from(addr.ip());
+            let tls_stream = tokio_rustls::TlsConnector::from(tls_cfg)
+                .connect(server_name, stream)
+                .await
+                .unwrap();
+            let (ws, _) = client_async(
+                format!("wss://{addr}"),
+                TestClientStream::Tls(Box::new(tls_stream)),
+            )
+            .await
+            .unwrap();
             Self { ws }
         }
 
@@ -1196,9 +1482,13 @@ mod tests {
 
     fn test_config() -> SignalingServerConfig {
         SignalingServerConfig {
-            bind_ws: "127.0.0.1:0".parse().unwrap(),
+            bind_ws: Some("127.0.0.1:0".parse().unwrap()),
             bind_ws_v6: None,
             bind_ws_v6_best_effort: false,
+            bind_wss: None,
+            bind_wss_v6: None,
+            bind_wss_v6_best_effort: false,
+            tls: None,
             access_token: None,
             wait_ttl: Duration::from_secs(10),
             start_delay_ms: 250,
@@ -1225,7 +1515,8 @@ mod tests {
             .await
             .unwrap();
 
-        let mut peer1 = TestWsClient::connect(bound.ws_addr).await;
+        let ws_addr = bound.ws_addr.unwrap();
+        let mut peer1 = TestWsClient::connect(ws_addr).await;
         peer1.send_signal(&sample_join("RoomA1", "alice", None)).await;
 
         match peer1.recv_signal(500).await.unwrap() {
@@ -1236,7 +1527,8 @@ mod tests {
             other => panic!("expected WaitingForPeer, got {other:?}"),
         }
 
-        let mut peer2 = TestWsClient::connect(bound.ws_addr).await;
+        let ws_addr = bound.ws_addr.unwrap();
+        let mut peer2 = TestWsClient::connect(ws_addr).await;
         peer2.send_signal(&sample_join("RoomA1", "bob", None)).await;
 
         let s1 = match peer1.recv_signal(500).await.unwrap() {
@@ -1273,7 +1565,7 @@ mod tests {
         cfg.access_token = Some("top-secret".to_string());
         let (bound, handle) = start_signaling_server(cfg, cancel.clone()).await.unwrap();
 
-        let mut bad_tok = TestWsClient::connect(bound.ws_addr).await;
+        let mut bad_tok = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         bad_tok
             .send_signal(&sample_join("Room01", "alice", Some("wrong")))
             .await;
@@ -1283,7 +1575,7 @@ mod tests {
         }
         bad_tok.expect_close(300).await;
 
-        let mut missing_tok = TestWsClient::connect(bound.ws_addr).await;
+        let mut missing_tok = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         missing_tok
             .send_signal(&sample_join("Room01", "alice", None))
             .await;
@@ -1292,7 +1584,7 @@ mod tests {
             other => panic!("expected Unauthorized, got {other:?}"),
         }
 
-        let mut bad_room = TestWsClient::connect(bound.ws_addr).await;
+        let mut bad_room = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         bad_room
             .send_signal(&sample_join("ab", "alice", Some("top-secret")))
             .await;
@@ -1301,7 +1593,7 @@ mod tests {
             other => panic!("expected InvalidInput, got {other:?}"),
         }
 
-        let mut leave_first = TestWsClient::connect(bound.ws_addr).await;
+        let mut leave_first = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         leave_first.send_signal(&ClientSignalMsg::LeaveRoom).await;
         match leave_first.recv_signal(500).await.unwrap() {
             ServerSignalMsg::Error(e) => assert!(matches!(e.error, ProbeError::InvalidInput(_))),
@@ -1319,14 +1611,14 @@ mod tests {
             .await
             .unwrap();
 
-        let mut p1 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p1 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p1.send_signal(&sample_join("Full12", "p1", None)).await;
         assert!(matches!(
             p1.recv_signal(500).await.unwrap(),
             ServerSignalMsg::WaitingForPeer(_)
         ));
 
-        let mut p2 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p2 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p2.send_signal(&sample_join("Full12", "p2", None)).await;
         assert!(matches!(
             p1.recv_signal(500).await.unwrap(),
@@ -1337,7 +1629,7 @@ mod tests {
             ServerSignalMsg::StartPunch(_)
         ));
 
-        let mut p3 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p3 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p3.send_signal(&sample_join("Full12", "p3", None)).await;
         match p3.recv_signal(500).await.unwrap() {
             ServerSignalMsg::Error(e) => assert_eq!(e.error, ProbeError::RoomFull),
@@ -1360,7 +1652,7 @@ mod tests {
         cfg.wait_ttl = Duration::from_millis(80);
         let (bound, handle) = start_signaling_server(cfg, cancel.clone()).await.unwrap();
 
-        let mut p1 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p1 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p1.send_signal(&sample_join("Ttl123", "p1", None)).await;
         assert!(matches!(
             p1.recv_signal(500).await.unwrap(),
@@ -1374,7 +1666,7 @@ mod tests {
         p1.expect_close(300).await;
 
         // Room can be re-created cleanly after timeout eviction
-        let mut p2 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p2 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p2.send_signal(&sample_join("Ttl123", "p2", None)).await;
         assert!(matches!(
             p2.recv_signal(500).await.unwrap(),
@@ -1392,14 +1684,14 @@ mod tests {
             .await
             .unwrap();
 
-        let mut p1 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p1 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p1.send_signal(&sample_join("Leave1", "p1", None)).await;
         assert!(matches!(
             p1.recv_signal(500).await.unwrap(),
             ServerSignalMsg::WaitingForPeer(_)
         ));
 
-        let mut p2 = TestWsClient::connect(bound.ws_addr).await;
+        let mut p2 = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         p2.send_signal(&sample_join("Leave1", "p2", None)).await;
         assert!(matches!(
             p1.recv_signal(500).await.unwrap(),
@@ -1432,7 +1724,7 @@ mod tests {
 
         let mut clients = Vec::with_capacity(MAX_ROOMS);
         for idx in 0..MAX_ROOMS {
-            let mut client = TestWsClient::connect(bound.ws_addr).await;
+            let mut client = TestWsClient::connect(bound.ws_addr.unwrap()).await;
             let room = format!("Rm{:04}", idx);
             client.send_signal(&sample_join(&room, "host", None)).await;
             assert!(matches!(
@@ -1442,7 +1734,7 @@ mod tests {
             clients.push(client);
         }
 
-        let mut overflow = TestWsClient::connect(bound.ws_addr).await;
+        let mut overflow = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         overflow
             .send_signal(&sample_join("Rm9999", "overflow", None))
             .await;
@@ -1455,7 +1747,7 @@ mod tests {
         drop(clients.pop());
         let mut retry = None;
         for _ in 0..10 {
-            let mut c = TestWsClient::connect(bound.ws_addr).await;
+            let mut c = TestWsClient::connect(bound.ws_addr.unwrap()).await;
             c.send_signal(&sample_join("Rm9999", "retry", None)).await;
             match c.recv_signal(500).await.unwrap() {
                 ServerSignalMsg::WaitingForPeer(w) => {
@@ -1482,7 +1774,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut client = TestWsClient::connect(bound.ws_addr).await;
+        let mut client = TestWsClient::connect(bound.ws_addr.unwrap()).await;
         client
             .ws
             .send(Message::Ping(b"hb".to_vec().into()))
@@ -1498,8 +1790,8 @@ mod tests {
         ));
 
         // Unmasked client frame must be rejected by RFC 6455 with Close(1002)
-        let bad_client = TestWsClient::connect(bound.ws_addr).await;
-        let MaybeTlsStream::Plain(mut raw_stream) = bad_client.ws.into_inner() else {
+        let bad_client = TestWsClient::connect(bound.ws_addr.unwrap()).await;
+        let TestClientStream::Plain(mut raw_stream) = bad_client.ws.into_inner() else {
             panic!("expected plain TcpStream");
         };
         raw_stream.write_all(&[0x81, 0x02, b'{', b'}']).await.unwrap();
@@ -1524,7 +1816,7 @@ mod tests {
             .unwrap();
 
         // Missing Upgrade: websocket header
-        let mut s1 = TcpStream::connect(bound.ws_addr).await.unwrap();
+        let mut s1 = TcpStream::connect(bound.ws_addr.unwrap()).await.unwrap();
         s1.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: abc\r\n\r\n")
             .await
             .unwrap();
@@ -1534,7 +1826,7 @@ mod tests {
         assert!(!resp1.starts_with("HTTP/1.1 101"));
 
         // Oversized (> 8 KB) handshake header
-        let mut s2 = TcpStream::connect(bound.ws_addr).await.unwrap();
+        let mut s2 = TcpStream::connect(bound.ws_addr.unwrap()).await.unwrap();
         let big_hdr = format!(
             "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-Pad: {}\r\n\r\n",
             "a".repeat(16 * 1024)
@@ -1564,12 +1856,12 @@ mod tests {
 
             let cancel = CancellationToken::new();
             let mut cfg = test_config();
-            cfg.bind_ws = SocketAddr::from(([0, 0, 0, 0], port));
+            cfg.bind_ws = Some(SocketAddr::from(([0, 0, 0, 0], port)));
             cfg.bind_ws_v6 = Some(format!("[::]:{port}").parse().unwrap());
 
             match start_signaling_server(cfg, cancel.clone()).await {
                 Ok((bound, handle)) => {
-                    assert_eq!(bound.ws_addr.port(), port);
+                    assert_eq!(bound.ws_addr.unwrap().port(), port);
                     assert_eq!(bound.ws_v6_addr.unwrap().port(), port);
 
                     let mut peer_v4 =
@@ -1613,5 +1905,244 @@ mod tests {
             "failed to bind ws 0.0.0.0 and [::] on the same ephemeral port: {:?}",
             last_err
         );
+    }
+
+    const TEST_CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBmjCCAUGgAwIBAgIUKDWUloPn9D5B90+P5QIabgx12HMwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPTmV0RXZhbCBUZXN0IENBMCAXDTI2MTEzMDEwMjA0OVoYDzIx
+MjYxMTA2MTAyMDQ5WjAaMRgwFgYDVQQDDA9OZXRFdmFsIFRlc3QgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAATD3ynYMIdOzl8Jj4h04wLYWiMMSSE1LKI7hnna
+32YG9pu6hG9d3z2UHlAfjXVYtXrcsDXdUfc4teq1SY7Q3Do+o2MwYTAdBgNVHQ4E
+FgQUKkYc2T93JI1X4dKO431P1s59xIcwHwYDVR0jBBgwFoAUKkYc2T93JI1X4dKO
+431P1s59xIcwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+zj0EAwIDRwAwRAIgAUMm5ku3vxsoaugqJrpDEnp7gQVxNaovGxyCHYJUwjUCIGIo
+hvvcr+SNcB14HyZvgq41wAOKZgsw4ji9RARxnof1
+-----END CERTIFICATE-----
+";
+
+    const TEST_LEAF_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2DCCAX2gAwIBAgIUIAfX57p6vfhZWKpmryobs40rM8YwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPTmV0RXZhbCBUZXN0IENBMCAXDTI2MTEzMDEwMjA0OVoYDzIx
+MjYxMTA2MTAyMDQ5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAQHbq6YNIHDwFEIznEPiPeVOgFE5N5YSirNUDUi363dG8zK
+7mfkv9KPoWAi8672NCLFfHf5qmBGC/ldMNh7gd9Yo4GkMIGhMAwGA1UdEwEB/wQC
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMCwGA1UdEQQl
+MCOCCWxvY2FsaG9zdIcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAdBgNVHQ4EFgQU
+U5PbEF57mvMXBjcB/lCvesrYeOkwHwYDVR0jBBgwFoAUKkYc2T93JI1X4dKO431P
+1s59xIcwCgYIKoZIzj0EAwIDSQAwRgIhAO24LcBGadlM1lRZP8/lIKR5L/XB4Ix0
+gPUNEEWFWvo0AiEA2eYL8tBeStEeSOVhnKTUbHWaDszBEFeotTnnWf2XEuU=
+-----END CERTIFICATE-----
+";
+
+    const TEST_LEAF_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgrC3tp7ZeKt7+fJuz
+3hL6tQpZ8aMMUAjNOy+eYAKtkWKhRANCAAQHbq6YNIHDwFEIznEPiPeVOgFE5N5Y
+SirNUDUi363dG8zK7mfkv9KPoWAi8672NCLFfHf5qmBGC/ldMNh7gd9Y
+-----END PRIVATE KEY-----
+";
+
+    struct TempTlsPemFiles {
+        dir: PathBuf,
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    }
+
+    impl TempTlsPemFiles {
+        fn create() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "neteval_server_tls_test_{}_{}",
+                std::process::id(),
+                n
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cert_path = dir.join("fullchain.pem");
+            let key_path = dir.join("privkey.pem");
+            let chain = format!("{TEST_LEAF_CERT_PEM}{TEST_CA_CERT_PEM}");
+            std::fs::write(&cert_path, chain).unwrap();
+            std::fs::write(&key_path, TEST_LEAF_KEY_PEM).unwrap();
+            Self {
+                dir,
+                cert_path,
+                key_path,
+            }
+        }
+
+        fn tls_config(&self) -> SignalingTlsConfig {
+            SignalingTlsConfig {
+                cert_path: self.cert_path.clone(),
+                key_path: self.key_path.clone(),
+            }
+        }
+    }
+
+    impl Drop for TempTlsPemFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn test_client_tls_config() -> Arc<rustls::ClientConfig> {
+        let mut root_store = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(TEST_CA_CERT_PEM.as_bytes()) {
+            root_store.add(cert.unwrap()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )
+    }
+
+    #[tokio::test]
+    async fn wss_server_pairs_two_tls_clients_and_forwards_leave() {
+        let pem = TempTlsPemFiles::create();
+        let cancel = CancellationToken::new();
+        let mut cfg = test_config();
+        cfg.bind_ws = None;
+        cfg.bind_wss = Some("127.0.0.1:0".parse().unwrap());
+        cfg.tls = Some(pem.tls_config());
+
+        let (bound, handle) = start_signaling_server(cfg, cancel.clone()).await.unwrap();
+        assert_eq!(bound.ws_addr, None);
+        let wss_addr = bound.wss_addr.unwrap();
+        let client_tls = test_client_tls_config();
+
+        let mut peer1 = TestWsClient::connect_wss(wss_addr, Arc::clone(&client_tls)).await;
+        peer1
+            .send_signal(&sample_join("WssSrv1", "alice", None))
+            .await;
+        assert!(matches!(
+            peer1.recv_signal(500).await.unwrap(),
+            ServerSignalMsg::WaitingForPeer(_)
+        ));
+
+        let mut peer2 = TestWsClient::connect_wss(wss_addr, client_tls).await;
+        peer2
+            .send_signal(&sample_join("WssSrv1", "bob", None))
+            .await;
+
+        let s1 = match peer1.recv_signal(500).await.unwrap() {
+            ServerSignalMsg::StartPunch(msg) => msg,
+            other => panic!("expected StartPunch for peer1, got {other:?}"),
+        };
+        let s2 = match peer2.recv_signal(500).await.unwrap() {
+            ServerSignalMsg::StartPunch(msg) => msg,
+            other => panic!("expected StartPunch for peer2, got {other:?}"),
+        };
+        assert_eq!(s1.session_id, s2.session_id);
+        assert_eq!(s1.peer_label, "bob");
+        assert_eq!(s2.peer_label, "alice");
+
+        peer1.send_signal(&ClientSignalMsg::LeaveRoom).await;
+        peer1.send_close().await;
+
+        assert_eq!(
+            peer2.recv_signal(500).await.unwrap(),
+            ServerSignalMsg::PeerLeft
+        );
+        peer2.expect_close(500).await;
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_and_wss_dual_listeners_share_rooms() {
+        let pem = TempTlsPemFiles::create();
+        let cancel = CancellationToken::new();
+        let mut cfg = test_config();
+        cfg.bind_ws = Some("127.0.0.1:0".parse().unwrap());
+        cfg.bind_wss = Some("127.0.0.1:0".parse().unwrap());
+        cfg.tls = Some(pem.tls_config());
+
+        let (bound, handle) = start_signaling_server(cfg, cancel.clone()).await.unwrap();
+        let ws_addr = bound.ws_addr.unwrap();
+        let wss_addr = bound.wss_addr.unwrap();
+
+        let mut peer_ws = TestWsClient::connect(ws_addr).await;
+        peer_ws
+            .send_signal(&sample_join("DualProto1", "ws-peer", None))
+            .await;
+        assert!(matches!(
+            peer_ws.recv_signal(500).await.unwrap(),
+            ServerSignalMsg::WaitingForPeer(_)
+        ));
+
+        let mut peer_wss = TestWsClient::connect_wss(wss_addr, test_client_tls_config()).await;
+        peer_wss
+            .send_signal(&sample_join("DualProto1", "wss-peer", None))
+            .await;
+
+        let s_ws = match peer_ws.recv_signal(500).await.unwrap() {
+            ServerSignalMsg::StartPunch(msg) => msg,
+            other => panic!("expected StartPunch for ws peer, got {other:?}"),
+        };
+        let s_wss = match peer_wss.recv_signal(500).await.unwrap() {
+            ServerSignalMsg::StartPunch(msg) => msg,
+            other => panic!("expected StartPunch for wss peer, got {other:?}"),
+        };
+        assert_eq!(s_ws.session_id, s_wss.session_id);
+        assert_eq!(s_ws.peer_label, "wss-peer");
+        assert_eq!(s_wss.peer_label, "ws-peer");
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wss_server_requires_tls_config_and_rejects_plain_client() {
+        let cancel = CancellationToken::new();
+        let mut missing_tls_cfg = test_config();
+        missing_tls_cfg.bind_ws = None;
+        missing_tls_cfg.bind_wss = Some("127.0.0.1:0".parse().unwrap());
+        missing_tls_cfg.tls = None;
+        let err = start_signaling_server(missing_tls_cfg, cancel.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        let pem = TempTlsPemFiles::create();
+        let mut cfg = test_config();
+        cfg.bind_ws = None;
+        cfg.bind_wss = Some("127.0.0.1:0".parse().unwrap());
+        cfg.tls = Some(pem.tls_config());
+
+        let (bound, handle) = start_signaling_server(cfg, cancel.clone()).await.unwrap();
+        let wss_addr = bound.wss_addr.unwrap();
+
+        let mut plain_sock = TcpStream::connect(wss_addr).await.unwrap();
+        let _ = plain_sock
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut buf = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_millis(500), plain_sock.read_to_end(&mut buf))
+                .await;
+        assert!(
+            matches!(read_res, Ok(Ok(_)) | Ok(Err(_))),
+            "expected TLS server to close connection on plain HTTP input, got {read_res:?}"
+        );
+        assert!(!buf.starts_with(b"HTTP/1.1 101"));
+
+        // Subsequent valid wss client still pairs normally
+        let mut valid_tls = TestWsClient::connect_wss(wss_addr, test_client_tls_config()).await;
+        valid_tls
+            .send_signal(&sample_join("AfterPlain", "tls-peer", None))
+            .await;
+        assert!(matches!(
+            valid_tls.recv_signal(500).await.unwrap(),
+            ServerSignalMsg::WaitingForPeer(_)
+        ));
+
+        cancel.cancel();
+        handle.await.unwrap();
     }
 }

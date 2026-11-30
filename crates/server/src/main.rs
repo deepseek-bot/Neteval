@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand};
 use protocol::{DEFAULT_PUNCH_START_DELAY_MS, DEFAULT_PUNCH_TIMEOUT_MS};
 use server::log_sink;
 use server::nat_echo::{run_echo_server, EchoServerConfig};
-use server::signaling::{run_signaling_server, SignalingServerConfig};
+use server::signaling::{run_signaling_server, SignalingServerConfig, SignalingTlsConfig};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +21,8 @@ const DEFAULT_SIGNALING_WS_PORT: u16 = 34780;
 Examples:
   neteval-server start
   neteval-server start ws:34780 --token secret
+  neteval-server start wss:443 --tls-cert fullchain.pem --tls-key privkey.pem --token secret
+  neteval-server start ws:34780 wss:443 --tls-cert fullchain.pem --tls-key privkey.pem
   neteval-server start ws:34780 --probe 34778,34779
 
 Default ports: 34778/udp (probe p1), 34779/udp (probe p2), 34780/tcp (signaling ws)"
@@ -46,6 +48,18 @@ struct CliArgs {
 
     #[arg(long)]
     ws_v6: Option<SocketAddr>,
+
+    #[arg(long)]
+    wss: Option<SocketAddr>,
+
+    #[arg(long)]
+    wss_v6: Option<SocketAddr>,
+
+    #[arg(long, global = true, value_name = "PEM_PATH")]
+    tls_cert: Option<PathBuf>,
+
+    #[arg(long, global = true, value_name = "PEM_PATH")]
+    tls_key: Option<PathBuf>,
 
     #[arg(long, global = true, default_value_t = DEFAULT_PUNCH_START_DELAY_MS)]
     ws_start_delay_ms: u32,
@@ -78,13 +92,15 @@ enum ServerCommand {
 Examples:
   neteval-server start
   neteval-server start ws:34780 --token secret
+  neteval-server start wss:443 --tls-cert fullchain.pem --tls-key privkey.pem --token secret
+  neteval-server start ws:34780 wss:443 --tls-cert fullchain.pem --tls-key privkey.pem
   neteval-server start ws:34780 --probe 34778,34779
   neteval-server start ws:34780 --no-probe
 
 Default ports: 34778/udp (probe p1), 34779/udp (probe p2), 34780/tcp (signaling ws)"
 )]
 struct StartArgs {
-    /// Endpoints in <proto>:<port> form (supported: ws; default: ws:34780)
+    /// Endpoints in <proto>:<port> form (supported: ws, wss; default: ws:34780)
     #[arg(value_name = "PROTO:PORT")]
     endpoints: Vec<String>,
 
@@ -122,16 +138,25 @@ fn parse_nonzero_port(raw_port: &str, context: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-fn parse_endpoints(endpoints: &[String]) -> Result<u16, String> {
+struct ParsedEndpoints {
+    ws_port: Option<u16>,
+    wss_port: Option<u16>,
+}
+
+fn parse_endpoints(endpoints: &[String]) -> Result<ParsedEndpoints, String> {
     if endpoints.is_empty() {
-        return Ok(DEFAULT_SIGNALING_WS_PORT);
+        return Ok(ParsedEndpoints {
+            ws_port: Some(DEFAULT_SIGNALING_WS_PORT),
+            wss_port: None,
+        });
     }
 
     let mut ws_port: Option<u16> = None;
+    let mut wss_port: Option<u16> = None;
     for raw in endpoints {
         let Some((proto_raw, port_raw)) = raw.split_once(':') else {
             return Err(format!(
-                "invalid endpoint '{raw}': expected <proto>:<port> (supported protocols: ws)"
+                "invalid endpoint '{raw}': expected <proto>:<port> (supported protocols: ws, wss)"
             ));
         };
         let proto = proto_raw.trim().to_ascii_lowercase();
@@ -143,20 +168,71 @@ fn parse_endpoints(endpoints: &[String]) -> Result<u16, String> {
                 }
                 ws_port = Some(port);
             }
+            "wss" => {
+                let port = parse_nonzero_port(port_raw, raw)?;
+                if wss_port.is_some() {
+                    return Err(format!("duplicate 'wss' endpoint '{raw}'"));
+                }
+                wss_port = Some(port);
+            }
             "" => {
                 return Err(format!(
-                    "invalid endpoint '{raw}': missing protocol before ':' (supported protocols: ws)"
+                    "invalid endpoint '{raw}': missing protocol before ':' (supported protocols: ws, wss)"
                 ));
             }
             other => {
                 return Err(format!(
-                    "unsupported protocol '{other}' in endpoint '{raw}'; supported protocols: ws"
+                    "unsupported protocol '{other}' in endpoint '{raw}'; supported protocols: ws, wss"
                 ));
             }
         }
     }
 
-    ws_port.ok_or_else(|| "no ws endpoint configured (supported protocols: ws)".to_string())
+    if let (Some(ws), Some(wss)) = (ws_port, wss_port) {
+        if ws == wss {
+            return Err(format!(
+                "ws and wss endpoints cannot share the same port ({ws})"
+            ));
+        }
+    }
+
+    if ws_port.is_none() && wss_port.is_none() {
+        return Err("no signaling endpoint configured (supported protocols: ws, wss)".to_string());
+    }
+
+    Ok(ParsedEndpoints { ws_port, wss_port })
+}
+
+fn resolve_tls_config(
+    cert: &Option<PathBuf>,
+    key: &Option<PathBuf>,
+    has_wss: bool,
+) -> Result<Option<SignalingTlsConfig>, String> {
+    match (cert, key) {
+        (Some(cert_path), Some(key_path)) => {
+            if !has_wss {
+                return Err(
+                    "--tls-cert/--tls-key requires a wss endpoint (e.g. 'start wss:443' or '--wss 0.0.0.0:443')"
+                        .to_string(),
+                );
+            }
+            Ok(Some(SignalingTlsConfig {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+            }))
+        }
+        (Some(_), None) => Err("--tls-cert requires --tls-key <PEM_PATH>".to_string()),
+        (None, Some(_)) => Err("--tls-key requires --tls-cert <PEM_PATH>".to_string()),
+        (None, None) => {
+            if has_wss {
+                return Err(
+                    "wss endpoint requires both --tls-cert <PEM_PATH> and --tls-key <PEM_PATH>"
+                        .to_string(),
+                );
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn parse_probe_ports(spec: &str) -> Result<(u16, u16), String> {
@@ -196,7 +272,9 @@ fn resolve_start_configs(
     cli: &CliArgs,
     start: &StartArgs,
 ) -> Result<(Option<EchoServerConfig>, Option<SignalingServerConfig>), String> {
-    let ws_port = parse_endpoints(&start.endpoints)?;
+    let parsed_endpoints = parse_endpoints(&start.endpoints)?;
+    let has_wss = parsed_endpoints.wss_port.is_some();
+    let tls = resolve_tls_config(&cli.tls_cert, &cli.tls_key, has_wss)?;
 
     let echo_cfg = if start.no_probe {
         None
@@ -217,9 +295,23 @@ fn resolve_start_configs(
     };
 
     let signaling_cfg = SignalingServerConfig {
-        bind_ws: SocketAddr::new(IpAddr::V4(start.bind_v4), ws_port),
-        bind_ws_v6: (!start.no_ipv6).then(|| SocketAddr::new(IpAddr::V6(start.bind_v6), ws_port)),
+        bind_ws: parsed_endpoints
+            .ws_port
+            .map(|p| SocketAddr::new(IpAddr::V4(start.bind_v4), p)),
+        bind_ws_v6: parsed_endpoints
+            .ws_port
+            .filter(|_| !start.no_ipv6)
+            .map(|p| SocketAddr::new(IpAddr::V6(start.bind_v6), p)),
         bind_ws_v6_best_effort: true,
+        bind_wss: parsed_endpoints
+            .wss_port
+            .map(|p| SocketAddr::new(IpAddr::V4(start.bind_v4), p)),
+        bind_wss_v6: parsed_endpoints
+            .wss_port
+            .filter(|_| !start.no_ipv6)
+            .map(|p| SocketAddr::new(IpAddr::V6(start.bind_v6), p)),
+        bind_wss_v6_best_effort: true,
+        tls,
         access_token: cli.token.clone(),
         start_delay_ms: cli.ws_start_delay_ms,
         punch_duration_ms: cli.ws_punch_duration_ms,
@@ -229,7 +321,9 @@ fn resolve_start_configs(
     Ok((echo_cfg, Some(signaling_cfg)))
 }
 
-fn resolve_legacy_configs(cli: &CliArgs) -> (Option<EchoServerConfig>, Option<SignalingServerConfig>) {
+fn resolve_legacy_configs(
+    cli: &CliArgs,
+) -> Result<(Option<EchoServerConfig>, Option<SignalingServerConfig>), String> {
     let echo_cfg = EchoServerConfig {
         bind_p1: cli.p1,
         bind_p2: cli.p2,
@@ -240,17 +334,25 @@ fn resolve_legacy_configs(cli: &CliArgs) -> (Option<EchoServerConfig>, Option<Si
         responder_id: cli.responder_id.clone(),
     };
 
-    let signaling_cfg = cli.ws.map(|ws_addr| SignalingServerConfig {
-        bind_ws: ws_addr,
+    let has_ws = cli.ws.is_some() || cli.ws_v6.is_some();
+    let has_wss = cli.wss.is_some() || cli.wss_v6.is_some();
+    let tls = resolve_tls_config(&cli.tls_cert, &cli.tls_key, has_wss)?;
+
+    let signaling_cfg = (has_ws || has_wss).then(|| SignalingServerConfig {
+        bind_ws: cli.ws,
         bind_ws_v6: cli.ws_v6,
         bind_ws_v6_best_effort: false,
+        bind_wss: cli.wss,
+        bind_wss_v6: cli.wss_v6,
+        bind_wss_v6_best_effort: false,
+        tls,
         access_token: cli.token.clone(),
         start_delay_ms: cli.ws_start_delay_ms,
         punch_duration_ms: cli.ws_punch_duration_ms,
         ..Default::default()
     });
 
-    (Some(echo_cfg), signaling_cfg)
+    Ok((Some(echo_cfg), signaling_cfg))
 }
 
 #[tokio::main]
@@ -265,7 +367,13 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        None => resolve_legacy_configs(&args),
+        None => match resolve_legacy_configs(&args) {
+            Ok(cfgs) => cfgs,
+            Err(err) => {
+                eprintln!("ERROR [0] [s2] invalid configuration: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
 
     if let Err(err) = log_sink::init_log(Some(&args.log_file), args.truncate_log, true) {
@@ -279,14 +387,17 @@ async fn main() -> ExitCode {
     log_sink::info(
         "s2",
         format!(
-            "starting neteval-server mode={} p1={:?} p2={:?} v6={:?} helper={:?} ws={:?} ws_v6={:?} ws_start_delay_ms={} ws_punch_duration_ms={} token_configured={} responder_id={:?} log_file={}",
+            "starting neteval-server mode={} p1={:?} p2={:?} v6={:?} helper={:?} ws={:?} ws_v6={:?} wss={:?} wss_v6={:?} tls_configured={} ws_start_delay_ms={} ws_punch_duration_ms={} token_configured={} responder_id={:?} log_file={}",
             if args.command.is_some() { "start" } else { "legacy" },
             echo_cfg.as_ref().map(|c| c.bind_p1),
             echo_cfg.as_ref().and_then(|c| c.bind_p2),
             echo_cfg.as_ref().and_then(|c| c.bind_v6),
             args.helper,
-            signaling_cfg.as_ref().map(|c| c.bind_ws),
+            signaling_cfg.as_ref().and_then(|c| c.bind_ws),
             signaling_cfg.as_ref().and_then(|c| c.bind_ws_v6),
+            signaling_cfg.as_ref().and_then(|c| c.bind_wss),
+            signaling_cfg.as_ref().and_then(|c| c.bind_wss_v6),
+            signaling_cfg.as_ref().is_some_and(|c| c.tls.is_some()),
             args.ws_start_delay_ms,
             args.ws_punch_duration_ms,
             args.token.is_some(),
@@ -361,7 +472,7 @@ mod tests {
         let cli = CliArgs::try_parse_from(args).map_err(|e| e.to_string())?;
         match &cli.command {
             Some(ServerCommand::Start(start)) => resolve_start_configs(&cli, start),
-            None => Ok(resolve_legacy_configs(&cli)),
+            None => resolve_legacy_configs(&cli),
         }
     }
 
@@ -382,12 +493,18 @@ mod tests {
         );
         assert!(echo.bind_v6_best_effort);
 
-        assert_eq!(sig.bind_ws, "0.0.0.0:34780".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            sig.bind_ws,
+            Some("0.0.0.0:34780".parse::<SocketAddr>().unwrap())
+        );
         assert_eq!(
             sig.bind_ws_v6,
             Some("[::]:34780".parse::<SocketAddr>().unwrap())
         );
         assert!(sig.bind_ws_v6_best_effort);
+        assert_eq!(sig.bind_wss, None);
+        assert_eq!(sig.bind_wss_v6, None);
+        assert_eq!(sig.tls, None);
     }
 
     #[test]
@@ -415,7 +532,10 @@ mod tests {
         assert_eq!(echo.bind_v6, None);
         assert_eq!(echo.access_token.as_deref(), Some("secret"));
 
-        assert_eq!(sig.bind_ws, "0.0.0.0:34800".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            sig.bind_ws,
+            Some("0.0.0.0:34800".parse::<SocketAddr>().unwrap())
+        );
         assert_eq!(sig.bind_ws_v6, None);
         assert_eq!(sig.access_token.as_deref(), Some("secret"));
     }
@@ -427,7 +547,10 @@ mod tests {
                 .unwrap();
         assert!(echo_opt.is_none());
         let sig = sig_opt.unwrap();
-        assert_eq!(sig.bind_ws, "0.0.0.0:34780".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            sig.bind_ws,
+            Some("0.0.0.0:34780".parse::<SocketAddr>().unwrap())
+        );
         assert_eq!(
             sig.bind_ws_v6,
             Some("[::]:34780".parse::<SocketAddr>().unwrap())
@@ -437,11 +560,91 @@ mod tests {
 
     #[test]
     fn start_rejects_unsupported_protocol_with_clear_error() {
-        let err = parse_and_resolve(&["neteval-server", "start", "wss:34781"]).unwrap_err();
+        let err = parse_and_resolve(&["neteval-server", "start", "quic:34781"]).unwrap_err();
         assert!(
-            err.contains("wss") && err.contains("ws"),
+            err.contains("quic") && err.contains("ws") && err.contains("wss"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn start_wss_and_dual_ws_wss_configuration() {
+        let (_echo, sig_only_wss) = parse_and_resolve(&[
+            "neteval-server",
+            "start",
+            "wss:443",
+            "--tls-cert",
+            "fullchain.pem",
+            "--tls-key",
+            "privkey.pem",
+        ])
+        .unwrap();
+        let sig = sig_only_wss.unwrap();
+        assert_eq!(sig.bind_ws, None);
+        assert_eq!(sig.bind_ws_v6, None);
+        assert_eq!(
+            sig.bind_wss,
+            Some("0.0.0.0:443".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            sig.bind_wss_v6,
+            Some("[::]:443".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            sig.tls,
+            Some(SignalingTlsConfig {
+                cert_path: PathBuf::from("fullchain.pem"),
+                key_path: PathBuf::from("privkey.pem"),
+            })
+        );
+
+        let (_echo, sig_dual) = parse_and_resolve(&[
+            "neteval-server",
+            "start",
+            "ws:34780",
+            "WSS:8443",
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem",
+        ])
+        .unwrap();
+        let dual = sig_dual.unwrap();
+        assert_eq!(
+            dual.bind_ws,
+            Some("0.0.0.0:34780".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            dual.bind_wss,
+            Some("0.0.0.0:8443".parse::<SocketAddr>().unwrap())
+        );
+
+        assert!(parse_and_resolve(&["neteval-server", "start", "wss:443"]).is_err());
+        assert!(
+            parse_and_resolve(&["neteval-server", "start", "wss:443", "--tls-cert", "c.pem"])
+                .is_err()
+        );
+        assert!(parse_and_resolve(&[
+            "neteval-server",
+            "start",
+            "ws:34780",
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem"
+        ])
+        .is_err());
+        assert!(parse_and_resolve(&[
+            "neteval-server",
+            "start",
+            "ws:34780",
+            "wss:34780",
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -474,6 +677,12 @@ mod tests {
             "127.0.0.1:34781",
             "--ws",
             "127.0.0.1:34782",
+            "--wss",
+            "127.0.0.1:34443",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
         ])
         .unwrap();
 
@@ -493,9 +702,20 @@ mod tests {
 
         assert_eq!(
             sig.bind_ws,
-            "127.0.0.1:34782".parse::<SocketAddr>().unwrap()
+            Some("127.0.0.1:34782".parse::<SocketAddr>().unwrap())
         );
         assert_eq!(sig.bind_ws_v6, None);
         assert!(!sig.bind_ws_v6_best_effort);
+        assert_eq!(
+            sig.bind_wss,
+            Some("127.0.0.1:34443".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            sig.tls,
+            Some(SignalingTlsConfig {
+                cert_path: PathBuf::from("cert.pem"),
+                key_path: PathBuf::from("key.pem"),
+            })
+        );
     }
 }

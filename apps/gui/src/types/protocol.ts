@@ -14,11 +14,12 @@ export type IpFamily = 'ipv4' | 'ipv6';
 
 export type PunchStrategy = 'standard_udp_v6_first' | 'ipv4_only' | 'ipv6_only';
 
-export type SignalingProtocol = 'ws';
+export type SignalingProtocol = 'ws' | 'wss';
 
-export const SIGNALING_PROTOCOLS: SignalingProtocol[] = ['ws'];
+export const SIGNALING_PROTOCOLS: SignalingProtocol[] = ['ws', 'wss'];
 
 export const DEFAULT_SIGNALING_PORT = 34780;
+export const DEFAULT_WSS_SIGNALING_PORT = 443;
 export const DEFAULT_PROBE_PORT_P1 = 34778;
 export const DEFAULT_PROBE_PORT_P2 = 34779;
 

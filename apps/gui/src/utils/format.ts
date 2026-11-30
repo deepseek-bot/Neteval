@@ -1,6 +1,7 @@
-import type {
-  AssessmentReport,
-  LinkProtocol,
+import {
+  DEFAULT_WSS_SIGNALING_PORT,
+  type AssessmentReport,
+  type LinkProtocol,
   LinkStepName,
   LinkTargetReport,
   NatFiltering,
@@ -224,13 +225,10 @@ export function validateRoomCode(code: string): string | null {
 export function validateWsUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return '请填写信令服务器 ws:// 地址';
+    return '请填写信令服务器 ws:// 或 wss:// 地址';
   }
-  if (/^wss:\/\//i.test(trimmed)) {
-    return '当前版本仅支持 ws:// 明文信令，暂不支持 wss://';
-  }
-  if (!/^ws:\/\//i.test(trimmed)) {
-    return '信令地址必须以 ws:// 开头';
+  if (!/^wss?:\/\//i.test(trimmed)) {
+    return '信令地址必须以 ws:// 或 wss:// 开头';
   }
   if (/[\s#]/.test(trimmed)) {
     return '信令地址不能包含空格或 # 片段';
@@ -384,16 +382,14 @@ export function parseServerPaste(
   if (!trimmed) {
     return { ok: true, host: '' };
   }
-  if (/^wss:\/\//i.test(trimmed)) {
-    return { ok: false, error: '当前版本仅支持 ws:// 明文信令，暂不支持 wss://' };
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^wss?:\/\//i.test(trimmed)) {
+    return { ok: false, error: '信令地址必须以 ws:// 或 wss:// 开头' };
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) && !/^ws:\/\//i.test(trimmed)) {
-    return { ok: false, error: '信令地址必须以 ws:// 开头' };
-  }
-  if (/^ws:\/\//i.test(trimmed)) {
+  if (/^wss?:\/\//i.test(trimmed)) {
     if (/[\s#]/.test(trimmed)) {
       return { ok: false, error: '信令地址不能包含空格或 # 片段' };
     }
+    const protocol: SignalingProtocol = /^wss:\/\//i.test(trimmed) ? 'wss' : 'ws';
     try {
       const parsed = new URL(trimmed);
       const host = normalizeHost(parsed.hostname);
@@ -405,7 +401,13 @@ export function parseServerPaste(
         if (port === null) {
           return { ok: false, error: '信令端口需为 1~65535 的整数' };
         }
-        return { ok: true, protocol: 'ws', host, ws_port: port };
+        return { ok: true, protocol, host, ws_port: port };
+      }
+      if (protocol === 'wss') {
+        return { ok: true, protocol: 'wss', host, ws_port: DEFAULT_WSS_SIGNALING_PORT };
+      }
+      if (/^ws:\/\/(?:\[[^\]]+\]|[^/?#:]+):80(?:[/?]|$)/i.test(trimmed)) {
+        return { ok: true, protocol: 'ws', host, ws_port: 80 };
       }
       return { ok: true, protocol: 'ws', host };
     } catch {

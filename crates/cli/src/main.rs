@@ -65,7 +65,7 @@ impl From<CliPunchStrategy> for PunchStrategy {
 
 #[derive(Debug, Args)]
 struct P2pArgs {
-    /// Signaling server WebSocket URL (e.g. ws://127.0.0.1:34780)
+    /// Signaling server WebSocket URL (e.g. ws://127.0.0.1:34780 or wss://signal.example.com)
     #[arg(long)]
     ws: String,
 

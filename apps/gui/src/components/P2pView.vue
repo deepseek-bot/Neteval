@@ -7,9 +7,10 @@ import {
   isRunning,
   runP2pTest,
   savePrefs,
+  setServerProtocol,
   stopCurrentTask,
 } from '../stores/appState';
-import { SIGNALING_PROTOCOLS } from '../types/protocol';
+import { SIGNALING_PROTOCOLS, type SignalingProtocol } from '../types/protocol';
 import {
   formatLossPct,
   formatMs,
@@ -174,11 +175,11 @@ function onToggleAction(): void {
         </select>
         <div class="server-endpoint">
           <select
-            v-model="appStore.serverForm.protocol"
+            :value="appStore.serverForm.protocol"
             class="mono proto-select"
             :disabled="runningThis"
             aria-label="信令协议"
-            @change="savePrefs"
+            @change="setServerProtocol(($event.target as HTMLSelectElement).value as SignalingProtocol)"
           >
             <option v-for="proto in SIGNALING_PROTOCOLS" :key="proto" :value="proto">
               {{ proto }}://
